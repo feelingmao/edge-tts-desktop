@@ -14,8 +14,8 @@
   speak.py --file a.txt --out D:\\a.mp3     只导出不播放
   speak.py --input a.txt --cache <指纹>    带缓存：听过的不再重复合成
 
-合成期间会把进度写进 bin\\synth_state.json，控制条读它显示「合成中 12/66」，
-所以点完之后马上就有反馈，不会出现「点了没动静」。
+播放时走「边播边合成」：第一段一好就开播，后面的段落源源不断接上去。
+进度写进 bin\\synth_state.json，控制条读它显示「边播边合成 N/M」。
 """
 import argparse
 import html
@@ -43,6 +43,8 @@ API = "http://127.0.0.1:8765"
 
 CREATE_NO_WINDOW = 0x08000000
 CONCURRENCY = 24
+STREAM_CONCURRENCY = 12   # 边播边合成时够用就行：一段约 35 秒音频，12 路供给绰绰有余，
+                          # 盲目堆并发反而容易被微软限流，出现返回残缺甚至 0 字节
 CHUNK_LEN = 200
 LOCK_TIMEOUT = 900.0   # 超过这个时间的锁视为残留
 
@@ -267,6 +269,182 @@ def synthesize(text, cfg, out_path):
     return {"ok": False, "error": (proc.stderr or "合成失败")[-300:]}
 
 
+def stream_play(text, cfg, title, final_out, out_mp3):
+    """边合成边播放：第 1 段一合成好就开播，后面的段落源源不断接上去。
+    长文不用再干等全部合成完，理论上任意长度都是「一秒出第一句」。"""
+    os.makedirs(READ, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    outdir = os.path.join(READ, "stream-%s" % stamp)
+    os.makedirs(outdir, exist_ok=True)
+    ready_path = os.path.join(outdir, "_ready.json")
+    abort_path = os.path.join(BIN, "stream.abort")
+    out_log = os.path.join(outdir, "_out.log")
+    err_log = os.path.join(outdir, "_err.log")
+    try:
+        os.remove(abort_path)
+    except Exception:
+        pass
+
+    txt_path = os.path.join(READ, "input_speak.txt")
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+    cmd = [
+        python_exe(), SYNTH, txt_path, out_mp3,
+        "--voice", cfg["voice"],
+        "--rate", cfg["rate"],
+        "--volume", cfg.get("volume", "+0%"),
+        "--pitch", cfg.get("pitch", "+0Hz"),
+        "--max-len", str(CHUNK_LEN),
+        "--concurrency", str(STREAM_CONCURRENCY),
+        "--tmp", os.path.join(READ, "_parts"),
+        "--state", STATE,
+        "--stream",
+        "--outdir", outdir,
+        "--ready", ready_path,
+        "--abort", abort_path,
+    ]
+    proxy = os.environ.get("EDGE_TTS_PROXY")
+    if proxy:
+        cmd += ["--proxy", proxy]
+
+    if not ensure_service():
+        write_state(state="error", msg="播放服务启动失败")
+        return {"ok": False, "error": "播放服务启动失败"}
+
+    # 输出重定向到文件，避免长时间运行时管道被写满卡住
+    try:
+        fo = open(out_log, "w", encoding="utf-8")
+        fe = open(err_log, "w", encoding="utf-8")
+        proc = subprocess.Popen(cmd, stdout=fo, stderr=fe, text=True,
+                                creationflags=CREATE_NO_WINDOW)
+    except Exception as e:
+        write_state(state="error", msg="启动合成失败")
+        return {"ok": False, "error": "启动合成失败: %s" % e}
+
+    next_idx = 0
+    started = False
+    started_at = 0.0
+    total = 0
+    t0 = time.time()
+
+    def collect(info):
+        """把已就绪且顺序连续的段落取出来；合成失败的段落直接跳过，不堵住后面"""
+        nonlocal next_idx
+        files = []
+        if not info:
+            return files
+        ready = set(info.get("ready") or [])
+        while next_idx in ready:
+            p = os.path.join(outdir, "part%03d.mp3" % next_idx)
+            if os.path.isfile(p + ".fail"):
+                next_idx += 1      # 这段彻底失败了，跳过继续
+                continue
+            try:
+                if not (os.path.isfile(p) and os.path.getsize(p) > 2000):
+                    break
+            except Exception:
+                break
+            files.append(p)
+            next_idx += 1
+        return files
+
+    def feed(files):
+        nonlocal started, started_at
+        if not files:
+            return
+        if not started:
+            r = http_json(API + "/queue", {"files": files, "title": title})
+            started = bool(r and r.get("ok"))
+            if started:
+                started_at = time.time()
+        else:
+            http_json(API + "/append", {"files": files, "title": title})
+
+    while proc.poll() is None:
+        info = None
+        try:
+            with open(ready_path, "r", encoding="utf-8") as f:
+                info = json.load(f)
+            total = int(info.get("total") or total)
+        except Exception:
+            info = None
+        feed(collect(info))
+
+        # 用户点了「停止」：播放服务的队列会被清空，这时把合成也一并停掉，别白跑请求
+        # 刚开播的前 2 秒不做这个判断，否则队列命令还没被服务处理完，会误以为被清空
+        if started and time.time() - started_at > 2.0:
+            st = http_json(API + "/status", timeout=1.2)
+            if st is not None and int(st.get("qtotal") or 0) == 0:
+                try:
+                    with open(abort_path, "w") as f:
+                        f.write("stop")
+                except Exception:
+                    pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    fo.close(); fe.close()
+                except Exception:
+                    pass
+                return {"ok": True, "aborted": True, "title": title}
+        time.sleep(0.15)
+
+    try:
+        proc.wait(timeout=30)
+    except Exception:
+        pass
+    try:
+        fo.close(); fe.close()
+    except Exception:
+        pass
+
+    # 收尾：最后几段可能刚好在退出前就绪
+    try:
+        with open(ready_path, "r", encoding="utf-8") as f:
+            feed(collect(json.load(f)))
+    except Exception:
+        pass
+
+    res = {}
+    try:
+        with open(out_log, "r", encoding="utf-8") as f:
+            for line in reversed(f.read().strip().splitlines()):
+                try:
+                    res = json.loads(line)
+                    break
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+    if not res.get("ok"):
+        msg = str(res.get("error") or "")
+        if not msg:
+            try:
+                msg = open(err_log, "r", encoding="utf-8").read()[-200:]
+            except Exception:
+                msg = "合成失败"
+        write_state(state="error", msg=msg[:120])
+        return {"ok": False, "error": msg or "合成失败"}
+
+    if out_mp3 != final_out:
+        try:
+            os.replace(out_mp3, final_out)
+        except Exception as e:
+            write_state(state="error", msg="写入缓存失败")
+            return {"ok": False, "error": "写入缓存失败: %s" % e}
+
+    write_state(state="done", done=total, total=total, file=final_out,
+                elapsed=round(time.time() - t0, 1))
+
+    return {"ok": True, "file": final_out, "title": title, "stream": True,
+            "parts": total, "duration": res.get("duration", 0),
+            "elapsed": round(time.time() - t0, 1)}
+
+
 def cleanup_old(days=1):
     try:
         now = time.time()
@@ -277,6 +455,17 @@ def cleanup_old(days=1):
             try:
                 if now - os.path.getmtime(p) > days * 86400:
                     os.remove(p)
+            except Exception:
+                pass
+        # 流式播放的分段目录：播完就没用了，隔天清掉
+        for name in os.listdir(READ):
+            if not name.startswith("stream-"):
+                continue
+            p = os.path.join(READ, name)
+            try:
+                if os.path.isdir(p) and now - os.path.getmtime(p) > days * 86400:
+                    import shutil
+                    shutil.rmtree(p, ignore_errors=True)
             except Exception:
                 pass
         parts = os.path.join(READ, "_parts")
@@ -393,45 +582,41 @@ def main():
         write_state(state="prep", done=0, total=0, title=title, chars=len(text), elapsed=0.0)
 
         t0 = time.time()
-        res = synthesize(text, cfg, out_mp3)
-        if not res.get("ok"):
-            write_state(state="error", msg=res.get("error", "合成失败")[:120])
-            print(json.dumps({"ok": False, "error": res.get("error", "合成失败")},
-                             ensure_ascii=False))
-            return 1
 
-        if out_mp3 != final_out:
-            try:
-                os.replace(out_mp3, final_out)
-            except Exception as e:
-                write_state(state="error", msg="写入缓存失败")
-                print(json.dumps({"ok": False, "error": "写入缓存失败: %s" % e}, ensure_ascii=False))
-                return 1
-        out_mp3 = final_out
-
+        # 导出 mp3：一次性合成完再写文件，没必要边导边播
         if args.out:
+            res = synthesize(text, cfg, out_mp3)
+            if not res.get("ok"):
+                write_state(state="error", msg=res.get("error", "合成失败")[:120])
+                print(json.dumps({"ok": False, "error": res.get("error", "合成失败")},
+                                 ensure_ascii=False))
+                return 1
             write_state(state="done", done=res.get("parts", 0), total=res.get("parts", 0),
                         file=out_mp3, elapsed=round(time.time() - t0, 1))
             print(json.dumps({"ok": True, "file": out_mp3, "duration": res.get("duration", 0),
                               "parts": res.get("parts", 0)}, ensure_ascii=False))
             return 0
 
-        if not ensure_service():
-            write_state(state="error", msg="播放服务启动失败")
-            print(json.dumps({"ok": False, "error": "播放服务启动失败"}, ensure_ascii=False))
+        # 播放：走流式，第一段合成完就开口，后面的边播边合成
+        try:
+            res = stream_play(text, cfg, title, final_out, out_mp3)
+        except Exception:
+            import traceback
+            tb = traceback.format_exc()
+            write_state(state="error", msg=("流式播放异常: " + tb.strip().splitlines()[-1])[:120])
+            print(json.dumps({"ok": False, "error": "流式播放异常", "detail": tb[-600:]},
+                             ensure_ascii=False))
+            return 1
+        if not res.get("ok"):
+            print(json.dumps(res, ensure_ascii=False))
             return 1
 
-        write_state(state="play", file=out_mp3, title=title)
-
-        played = http_json(API + "/play", {"file": out_mp3, "title": title})
-        if not played or not played.get("ok"):
-            write_state(state="error", msg="播放失败")
-            print(json.dumps({"ok": False, "error": "播放失败"}, ensure_ascii=False))
-            return 1
-
-        print(json.dumps({"ok": True, "file": out_mp3, "title": title, "chars": len(text),
-                          "duration": res.get("duration", 0), "parts": res.get("parts", 0),
-                          "elapsed": round(time.time() - t0, 1)}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "file": res.get("file"), "title": title,
+                          "chars": len(text), "stream": True,
+                          "duration": res.get("duration", 0),
+                          "parts": res.get("parts", 0),
+                          "elapsed": res.get("elapsed", round(time.time() - t0, 1))},
+                         ensure_ascii=False))
         return 0
     finally:
         release_lock()
