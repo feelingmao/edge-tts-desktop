@@ -1,4 +1,4 @@
-﻿<#
+<#
   edge-tts 便捷朗读工具
   ---------------------------------------------------------------
   tts "要朗读的文字"
@@ -191,7 +191,7 @@ function Get-WebText([string]$url) {
     $headLen = [Math]::Min(4096, $bytes.Length - 1)
     $head = [Text.Encoding]::ASCII.GetString($bytes, 0, $headLen)
     $html = $null
-    $cs = [regex]::Match($head, '(?i)charset\s*=\s*["'']?([\w\-]+)')
+    $cs = [regex]::Match($head, '(?i)charset\s*=\s*["'' ]?([\w\-]+)')
     if ($cs.Success) {
         try { $html = [Text.Encoding]::GetEncoding($cs.Groups[1].Value).GetString($bytes) } catch { }
     }
@@ -319,7 +319,7 @@ Get-ChildItem $ReadDir -Filter '*.mp3' -ErrorAction SilentlyContinue |
 
 $mp3 = Join-Path $ReadDir ("tts-$stamp.mp3")
 
-# 分段并发合成（200 字一段，最多 4 段同时请求），比整段一次性请求快 2~3 倍
+# 分段并发合成（200 字一段，24 段同时请求），比整段一次性请求快 4 倍左右
 $synthScript = Join-Path $Bin 'synth.py'
 $synthArgs = @(
     $synthScript, $txtPath, $mp3,
@@ -328,7 +328,7 @@ $synthArgs = @(
     '--volume', $cfg.volume,
     '--pitch', $cfg.pitch,
     '--max-len', '200',
-    '--concurrency', '4',
+    '--concurrency', '24',
     '--tmp', (Join-Path $ReadDir '_parts')
 )
 if ($env:EDGE_TTS_PROXY) { $synthArgs += @('--proxy', $env:EDGE_TTS_PROXY) }
