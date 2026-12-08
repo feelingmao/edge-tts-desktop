@@ -9,6 +9,8 @@ Edge-TTS 播放服务
 接口（全部 127.0.0.1:8765）：
   GET  /status                    读取当前状态
   POST /play    {"file":"...","title":"..."}
+  POST /queue   {"files":[...],"title":"...","start":0}   设为播放队列
+  POST /append  {"files":[...]}                            向队尾追加（边合成边喂）
   POST /pause   POST /resume   POST /toggle   POST /stop
   POST /seek    {"pos":12.5}
   POST /volume  {"value":60}
@@ -56,6 +58,8 @@ STATUS = {
     "dur": 0.0,
     "volume": 50,
     "rate": 1.0,
+    "qindex": 0,          # 队列模式：当前第几段（从 1 开始，0 表示不在队列模式）
+    "qtotal": 0,          # 队列里目前有多少段（合成中会不断变多）
 }
 
 CMDS = queue.Queue()
@@ -91,6 +95,63 @@ class Player:
         self.probe_until = 0.0
         self._pos = 0.0
         self.state = "stopped"
+
+        # ---- 队列模式：边合成边播放用 ----
+        # queue 里是按顺序排好的分段 mp3，播完一段自动接下一段；
+        # 后续段落合成好了随时 append 进来，音频不中断。
+        self.queue = []
+        self.q_durations = []
+        self.q_index = -1
+        self.q_offset = 0.0
+        self.queue_mode = False
+        self.q_title = ""
+
+    # ---- 队列 ----
+    def set_queue(self, files, title="", start=0):
+        files = [os.path.abspath(f) for f in (files or []) if f and os.path.isfile(f)]
+        if not files:
+            raise RuntimeError("队列为空")
+        self.queue = files
+        self.q_durations = [0.0] * len(files)
+        self.q_index = -1
+        self.q_offset = 0.0
+        self.queue_mode = True
+        self.q_title = title or "朗读"
+        start = max(0, min(int(start or 0), len(files) - 1))
+        self.q_index = start - 1
+        self._advance()
+        return {"file": self.file, "index": self.q_index + 1, "total": len(self.queue)}
+
+    def append_queue(self, files, title=""):
+        files = [os.path.abspath(f) for f in (files or []) if f and os.path.isfile(f)]
+        if not files:
+            return {"appended": 0, "total": len(self.queue)}
+        if not self.queue_mode:
+            return self.set_queue(files, title)
+        self.queue.extend(files)
+        self.q_durations.extend([0.0] * len(files))
+        # 上一段已经播完在等着，新段一到立刻接上
+        if self.state == "ended" and self.q_index + 1 < len(self.queue):
+            self._advance()
+        return {"appended": len(files), "index": self.q_index + 1, "total": len(self.queue)}
+
+    def _advance(self):
+        nxt = self.q_index + 1
+        if nxt >= len(self.queue):
+            self.state = "ended"
+            return False
+        # 离开这一段之前把它的真实时长记下来，用于整体时间轴
+        if 0 <= self.q_index < len(self.q_durations) and self.duration > 0:
+            self.q_durations[self.q_index] = self.duration
+        self.q_offset = sum(self.q_durations[:nxt])
+        self.q_index = nxt
+        self.load_and_play(self.queue[nxt], self.q_title)
+        return True
+
+    def q_status(self):
+        if not self.queue_mode:
+            return 0, 0
+        return self.q_index + 1, len(self.queue)
 
     # ---- 控制 ----
     def load_and_play(self, path, title=""):
@@ -128,12 +189,40 @@ class Player:
         self.wmp.controls.stop()
         self.state = "stopped"
         self._pos = 0.0
+        # 停止要连队列一起清掉，否则播完一段会自动接下去
+        self.queue_mode = False
+        self.queue = []
+        self.q_durations = []
+        self.q_index = -1
+        self.q_offset = 0.0
         return True
 
     def seek(self, pos):
         if not self.file:
             raise RuntimeError("没有可跳转的内容")
         pos = max(0.0, float(pos))
+
+        if self.queue_mode:
+            # 队列模式下先按各段时长换算出落在哪一段，再段内跳转
+            if 0 <= self.q_index < len(self.q_durations) and self.duration > 0:
+                self.q_durations[self.q_index] = self.duration
+            acc = 0.0
+            for i in range(len(self.queue)):
+                d = self.q_durations[i]
+                if d <= 0:
+                    break          # 后面的段还没播过，时长未知，只能到这
+                if pos < acc + d:
+                    if i != self.q_index:
+                        self.q_index = i - 1
+                        self._advance()
+                    self.wmp.controls.currentPosition = max(0.0, pos - acc)
+                    self.q_offset = acc
+                    self._pos = pos
+                    return True
+                acc += d
+            # 超出已知范围就停在已播范围的末尾
+            return True
+
         if self.duration > 0:
             pos = min(pos, self.duration - 0.2)
         self.wmp.controls.currentPosition = pos
@@ -192,18 +281,35 @@ class Player:
             if self.state == "ended" and self.duration > 0 and pos < 0.5:
                 pos = self.duration
             self._pos = pos
+
+            # 队列模式：这一段播完了就自动接下一段（下一段可能还在合成，等 append 时再接）
+            if self.queue_mode and self.state == "ended" and self.q_index + 1 < len(self.queue):
+                if 0 <= self.q_index < len(self.q_durations) and self.duration > 0:
+                    self.q_durations[self.q_index] = self.duration
+                self._advance()
         except Exception:
             pass
 
+        # 队列模式下对外报的是整篇的累计时间轴，进度条才连贯
+        if self.queue_mode:
+            disp_pos = self.q_offset + self._pos
+            disp_dur = self.q_offset + self.duration
+        else:
+            disp_pos = self._pos
+            disp_dur = self.duration
+
+        qi, qt = self.q_status()
         STATUS.update({
             "ok": True,
             "state": self.state,
             "file": self.file,
             "title": self.title,
-            "pos": round(self._pos, 2),
-            "dur": round(self.duration, 2),
+            "pos": round(disp_pos, 2),
+            "dur": round(disp_dur, 2),
             "volume": self.volume,
             "rate": self.rate,
+            "qindex": qi,
+            "qtotal": qt,
         })
 
 
@@ -212,6 +318,10 @@ def handle(player, cmd):
     p = cmd.payload
     if n == "play":
         return player.load_and_play(p.get("file"), p.get("title", ""))
+    if n == "queue":
+        return player.set_queue(p.get("files"), p.get("title", ""), p.get("start", 0))
+    if n == "append":
+        return player.append_queue(p.get("files"), p.get("title", ""))
     if n == "pause":
         return player.pause()
     if n == "resume":
@@ -269,7 +379,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             payload = {}
 
-        if route not in ("play", "pause", "resume", "toggle", "stop", "seek",
+        if route not in ("play", "queue", "append", "pause", "resume", "toggle", "stop", "seek",
                          "volume", "rate", "quit"):
             self._json({"ok": False, "error": "unknown endpoint"}, 404)
             return
