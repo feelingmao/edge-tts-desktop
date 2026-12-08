@@ -19,7 +19,6 @@ $cscArgs = @(
     '/r:System.Drawing.dll'
     '/r:System.Web.Extensions.dll'
     "$root\src\TtsBar.cs"
-    "$root\src\PlaylistForm.cs"
 )
 
 if (Test-Path "$root\app.ico") {
