@@ -283,6 +283,47 @@ namespace TtsBar
                     int total = (int)Program.D(syn, "total");
                     double el = Program.D(syn, "elapsed");
 
+                    // 边播边合成：这时合成还在跑，但音频已经出来了，
+                    // 进度条要走播放进度，不然一直是「合成中」看不到在放哪
+                    string pstate = Program.S(st, "state");
+                    bool nowPlaying = pstate == "playing" || pstate == "paused";
+                    if (nowPlaying && total > 0)
+                    {
+                        double ppos = Program.D(st, "pos");
+                        double pdur = Program.D(st, "dur");
+                        int pvol = (int)Program.D(st, "volume");
+                        lastPos = ppos;
+                        lastDur = pdur;
+                        lblTime.Text = Fmt(ppos) + " / " + Fmt(pdur);
+                        if (pdur > 0 && !prog.Dragging)
+                        {
+                            double r2 = ppos / pdur;
+                            if (r2 < 0) r2 = 0;
+                            if (r2 > 1) r2 = 1;
+                            prog.Ratio = r2;
+                        }
+                        lblTip.Text = "● 边播边合成 " + done + "/" + total;
+                        lblTip.ForeColor = Program.C_ACCENT;
+                        if (pstate == "playing")
+                        {
+                            btnPlay.Text = "暂停";
+                            btnPlay.FillColor = Program.C_ACCENT;
+                        }
+                        else
+                        {
+                            btnPlay.Text = "继续";
+                            btnPlay.FillColor = Program.C_GREEN;
+                        }
+                        btnPlay.Invalidate();
+                        if (!volSlider.Dragging && volSlider.Value != pvol)
+                        {
+                            if (pvol < volSlider.Minimum) pvol = volSlider.Minimum;
+                            if (pvol > volSlider.Maximum) pvol = volSlider.Maximum;
+                            volSlider.SetValueSilent(pvol);
+                        }
+                        return;
+                    }
+
                     if (total > 0)
                     {
                         lblTip.Text = "● 合成中 " + done + "/" + total;
