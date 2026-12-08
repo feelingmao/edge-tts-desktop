@@ -1,0 +1,21 @@
+# 编译产物
+TtsBar.exe
+app.ico
+*.pdb
+
+# 运行时数据
+playlist.json
+bar_pos.json
+config.json
+read/
+audio/
+
+# Python
+__pycache__/
+*.pyc
+python/
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store
