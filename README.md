@@ -43,7 +43,8 @@ Windows 上的轻量朗读工具：用微软 Edge 的在线语音合成，配一
 └──────────────┘
 ```
 
-- `src/TtsBar.cs` —— C# WinForms 控制条（单窗口，列表内嵌），编译成一个 exe，不依赖 PowerShell
+- `src/TtsBar.cs`、`src/TtsBar.Playlist.cs` —— C# WinForms 控制条（单窗口，列表内嵌；主窗口用 `partial class` 分两块：界面/布局/拖动缩放 与 播放列表/状态轮询），编译成一个 exe，不依赖 PowerShell
+- `src/UiKit.cs` —— 自绘控件集合（按钮、下拉、进度条、滑块），全部代码绘制，无第三方依赖
 - `python/player_service.py` —— 常驻播放服务，用 Windows 自带的 WMPlayer.OCX 解码播放，暴露 HTTP 接口
 - `python/speak.py` —— 朗读入口：清洗文本 / 读文件 / 读剪贴板，查缓存、交给合成，再通知服务播放
 - `python/synth.py` —— 分段并发合成，去掉每段 ID3 头后按字节拼接
@@ -75,13 +76,13 @@ Windows 上的轻量朗读工具：用微软 Edge 的在线语音合成，配一
 
 ```powershell
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
-  /target:winexe /optimize+ /win32icon:app.ico `
+  /target:winexe /optimize+ /codepage:65001 /win32icon:app.ico `
   /out:TtsBar.exe `
   /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll `
-  src\TtsBar.cs
+  src\TtsBar.cs src\TtsBar.Playlist.cs src\UiKit.cs
 ```
 
-不依赖 Visual Studio，也不依赖 .NET SDK。
+不依赖 Visual Studio，也不依赖 .NET SDK。`/codepage:65001` 让 csc 按 UTF-8 读源码，所以源码文件存成无 BOM 也能正确编译中文注释和字符串字面量。
 
 ## 播放服务的接口
 
