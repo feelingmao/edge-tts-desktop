@@ -168,22 +168,69 @@ namespace TtsBar
             }
         }
 
+        // ---------------- 缓存 ---------------- 
+
+        // 缓存的 key 必须和播放时传给 speak.py --cache 的完全一致，
+        // 否则删列表时对不上文件：文本按正文 MD5，文件按「路径 + 大小 + 修改时间」。
+        string CacheKey(PlayItem it)
+        {
+            try
+            {
+                if (it.kind == "file")
+                {
+                    if (string.IsNullOrEmpty(it.file) || !File.Exists(it.file)) return "";
+                    var fi = new FileInfo(it.file);
+                    return Program.Md5(it.file + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks);
+                }
+                string t = (it.text ?? "").Trim();
+                return t.Length > 0 ? Program.Md5(t) : "";
+            }
+            catch { return ""; }
+        }
+
+        // 删掉这一条对应的全部缓存（不同音色、不同语速各存一个文件）
+        int PurgeCacheFor(PlayItem it)
+        {
+            int n = 0;
+            try
+            {
+                string key = CacheKey(it);
+                if (key.Length == 0) return 0;
+                string dir = Path.Combine(Program.Root, "cache");
+                if (!Directory.Exists(dir)) return 0;
+                foreach (var f in Directory.GetFiles(dir, key + "_*.mp3"))
+                {
+                    try { File.Delete(f); n++; }
+                    catch { }
+                }
+            }
+            catch { }
+            return n;
+        }
+
         void DeleteSelected()
         {
             if (box.SelectedIndex < 0 || box.SelectedIndex >= items.Count) return;
+            int n = PurgeCacheFor(items[box.SelectedIndex]);
             items.RemoveAt(box.SelectedIndex);
             SaveStore();
             Refresh2();
+            if (lblCount != null)
+                lblCount.Text = n > 0 ? ("已删除，清掉 " + n + " 个缓存") : "已删除";
         }
 
         void ClearAll()
         {
             if (items.Count == 0) return;
-            if (MessageBox.Show("清空整个播放列表？", "确认", MessageBoxButtons.OKCancel,
-                    MessageBoxIcon.Question) != DialogResult.OK) return;
+            if (MessageBox.Show("清空整个播放列表？\n对应的合成缓存也会一起删掉，下次要重新合成。",
+                    "确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            int n = 0;
+            foreach (var it in items) n += PurgeCacheFor(it);
             items.Clear();
             SaveStore();
             Refresh2();
+            if (lblCount != null)
+                lblCount.Text = n > 0 ? ("已清空，删掉 " + n + " 个缓存") : "已清空";
         }
 
         void DrawRow(object sender, DrawItemEventArgs e)
