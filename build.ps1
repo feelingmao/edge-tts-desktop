@@ -1,24 +1,27 @@
-# 编译朗读控制条
-# 用系统自带的 csc.exe，不需要 Visual Studio 或 .NET SDK
+# Build the TTS bar with the csc.exe that ships with Windows (.NET Framework 4.x).
+# No Visual Studio / .NET SDK needed. Source files are read as UTF-8 regardless of BOM.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 if (-not (Test-Path $csc)) {
-    throw "找不到 csc.exe：$csc（需要 .NET Framework 4.x）"
+    throw "csc.exe not found: $csc (.NET Framework 4.x required)"
 }
 
 $cscArgs = @(
     '/nologo'
     '/target:winexe'
     '/optimize+'
+    '/codepage:65001'
     "/out:$root\TtsBar.exe"
     '/r:System.dll'
     '/r:System.Windows.Forms.dll'
     '/r:System.Drawing.dll'
     '/r:System.Web.Extensions.dll'
     "$root\src\TtsBar.cs"
+    "$root\src\TtsBar.Playlist.cs"
+    "$root\src\UiKit.cs"
 )
 
 if (Test-Path "$root\app.ico") {
@@ -27,7 +30,7 @@ if (Test-Path "$root\app.ico") {
 
 & $csc $cscArgs
 if ($LASTEXITCODE -ne 0) {
-    throw "编译失败，退出码 $LASTEXITCODE"
+    throw "build failed with exit code $LASTEXITCODE"
 }
 
-Write-Host "已生成 $root\TtsBar.exe"
+Write-Host "Built $root\TtsBar.exe"
