@@ -193,6 +193,13 @@ namespace TtsBar
         Selector selVoice, selRate;
         ListBox box;
         NotifyIcon tray;
+        System.Windows.Forms.Timer backTimer;
+        uint myPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
         List<PlayItem> items = new List<PlayItem>();
 
@@ -237,7 +244,8 @@ namespace TtsBar
             DoubleBuffered = true;
             BackColor = Program.C_BG;
             Text = "朗读控制条";
-            TopMost = true;
+            // 默认不置顶：只有窗口处于激活状态时才临时浮起，一失焦就让位给别的窗口
+            TopMost = false;
             ShowInTaskbar = true;
             MaximizeBox = false;
 
@@ -255,6 +263,31 @@ namespace TtsBar
                 Activate();
                 ThreadPool.QueueUserWorkItem(delegate { EnsureService(); });
             };
+
+            // 焦点跟随：激活时浮到最前，切到别的程序就退到后面去，不做常驻置顶
+            // 用定时器轮询前台窗口，比 Deactivate 事件可靠（菜单/对话框不会误判）
+            backTimer = new System.Windows.Forms.Timer();
+            backTimer.Interval = 400;
+            backTimer.Tick += delegate
+            {
+                if (!Visible) return;
+                IntPtr fg = GetForegroundWindow();
+                uint fpid = 0;
+                if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fpid);
+                // 前台窗口属于本进程（含下拉菜单、文件对话框）就算“有焦点”
+                bool mine = fpid != 0 && fpid == myPid;
+                if (mine)
+                {
+                    if (!TopMost) TopMost = true;
+                }
+                else if (TopMost)
+                {
+                    // 真的被别的程序接管了：取消置顶并沉到后面，不再压着别人
+                    TopMost = false;
+                    SendToBack();
+                }
+            };
+            backTimer.Start();
         }
 
         // ---------------- 缩放辅助 ----------------
