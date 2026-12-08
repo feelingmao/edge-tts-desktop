@@ -102,14 +102,14 @@ def clean(text):
     text = re.sub(r"~~~.*?~~~", "", text, flags=re.S)
     text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
     text = re.sub(r"<[^>]+>", "", text)                        # HTML 标签
-    text = re.sub(r"!\\[[^\\]]*\\]\\([^)]*\\)", "", text)           # 图片
-    text = re.sub(r"\\[([^\\]]*)\\]\\([^)]*\\)", r"\\1", text)       # 链接留文字
-    text = re.sub(r"^\\s{0,3}#{1,6}\\s*", "", text, flags=re.M)  # 标题井号
-    text = re.sub(r"^\\s*[-*+]\\s+", "", text, flags=re.M)       # 列表符号
-    text = re.sub(r"^\\s*\\d+\\.\\s+", "", text, flags=re.M)       # 有序列表
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)           # 图片
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)       # 链接留文字
+    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.M)  # 标题井号
+    text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.M)       # 列表符号
+    text = re.sub(r"^\s*\d+\.\s+", "", text, flags=re.M)       # 有序列表
     text = re.sub(r"[*_`]+", "", text)                         # 强调符号
-    text = re.sub(r"^\\s*>\\s?", "", text, flags=re.M)           # 引用
-    text = re.sub(r"https?://\\S+", "", text)                   # 裸链接
+    text = re.sub(r"^\s*>\s?", "", text, flags=re.M)           # 引用
+    text = re.sub(r"https?://\S+", "", text)                   # 裸链接
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
