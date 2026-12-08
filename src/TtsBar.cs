@@ -15,6 +15,17 @@ using System.Windows.Forms;
 
 namespace TtsBar
 {
+    class PlayItem
+    {
+        public string id { get; set; }
+        public string time { get; set; }
+        public int len { get; set; }
+        public string text { get; set; }
+        public string title { get; set; }
+        public string kind { get; set; }   // text / file
+        public string file { get; set; }
+    }
+
     static class Program
     {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -26,45 +37,21 @@ namespace TtsBar
 
         static Mutex singleMutex;
 
-        const string ApiBase = "http://127.0.0.1:8765";
-        const int W = 640;
-        const int H = 126;
+        public const string ApiBase = "http://127.0.0.1:8765";
 
         public static readonly Color C_BG = ColorTranslator.FromHtml("#1C1D20");
+        public static readonly Color C_BG2 = ColorTranslator.FromHtml("#202226");
         public static readonly Color C_PANEL = ColorTranslator.FromHtml("#2D2F34");
         public static readonly Color C_TEXT = ColorTranslator.FromHtml("#E8E8EA");
         public static readonly Color C_DIM = ColorTranslator.FromHtml("#8A8C92");
         public static readonly Color C_ACCENT = ColorTranslator.FromHtml("#4A9EFF");
         public static readonly Color C_GREEN = ColorTranslator.FromHtml("#3FBF6F");
         public static readonly Color C_TRACK = ColorTranslator.FromHtml("#3A3C42");
+        public static readonly Color C_ERR = ColorTranslator.FromHtml("#E06060");
+        public static readonly Color C_WARN = ColorTranslator.FromHtml("#E0A030");
 
-        static string root, binDir, cfgPath, posPath, pyw, svcScript;
-        static Form form;
-        static FlatBtn btnPlay, btnStop, btnReplay, btnList, btnFile;
-        static Label lblTitle, lblTime, lblTip;
-        static Progress2 prog;
-        static Slider volSlider;
-        static Selector selVoice, selRate;
-        static System.Windows.Forms.Timer tick;
-        static NotifyIcon tray;
-        static bool dragging, closingToTray, loadingConfig;
-        static Point dragOffset;
-        static double lastPos, lastDur;
-        static bool serviceStarted;
-
-        static readonly string[] VoiceIds = {
-            "zh-CN-YunxiNeural", "zh-CN-YunjianNeural", "zh-CN-YunyangNeural", "zh-CN-YunxiaNeural",
-            "zh-CN-XiaoxiaoNeural", "zh-CN-XiaoyiNeural", "zh-CN-liaoning-XiaobeiNeural",
-            "zh-CN-shaanxi-XiaoniNeural", "zh-HK-HiuMaanNeural", "zh-TW-HsiaoChenNeural",
-            "en-US-AriaNeural", "en-US-GuyNeural"
-        };
-        static readonly string[] VoiceNames = {
-            "云希·男声自然", "云健·男声浑厚", "云扬·男声播报", "云夏·男声少年",
-            "晓晓·女声亲切", "晓伊·女声活泼", "晓北·东北女声",
-            "晓妮·陕西女声", "曉曼·粤语女声", "曉臻·台湾女声",
-            "Aria·英文女声", "Guy·英文男声"
-        };
-        static readonly string[] RateValues = { "-30%", "-20%", "-10%", "+0%", "+10%", "+15%", "+20%", "+30%", "+50%" };
+        public static string Root;
+        public static string BinDir;
 
         [STAThread]
         static void Main()
@@ -73,11 +60,10 @@ namespace TtsBar
             singleMutex = new Mutex(true, "TtsBar_SingleInstance_9F3A", out createdNew);
             if (!createdNew)
             {
-                // 已经有一个在跑，把它的窗口叫到前面来，自己退出
                 IntPtr existing = FindWindow(null, "朗读控制条");
                 if (existing != IntPtr.Zero)
                 {
-                    ShowWindow(existing, 9);   // SW_RESTORE
+                    ShowWindow(existing, 9);
                     SetForegroundWindow(existing);
                 }
                 return;
@@ -86,473 +72,20 @@ namespace TtsBar
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            binDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            root = Path.GetDirectoryName(binDir);
-            cfgPath = Path.Combine(binDir, "config.json");
-            posPath = Path.Combine(binDir, "bar_pos.json");
-            pyw = Path.Combine(root, "python", "pythonw.exe");
-            svcScript = Path.Combine(binDir, "player_service.py");
+            BinDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            Root = Path.GetDirectoryName(BinDir);
 
-            BuildUi();
-            Application.Run(form);
+            Application.Run(new MainForm());
         }
 
         public static Font UiFont(float size, bool bold)
         {
+            if (size < 5f) size = 5f;
             try { return new Font("微软雅黑", size, bold ? FontStyle.Bold : FontStyle.Regular); }
             catch { return new Font(FontFamily.GenericSansSerif, size, bold ? FontStyle.Bold : FontStyle.Regular); }
         }
 
-        static void BuildUi()
-        {
-            form = new Form();
-            form.FormBorderStyle = FormBorderStyle.None;
-            form.StartPosition = FormStartPosition.Manual;
-            form.ClientSize = new Size(W, H);
-            form.BackColor = C_BG;
-            form.ShowInTaskbar = true;
-            form.Text = "朗读控制条";
-            form.TopMost = true;
-            form.MaximizeBox = false;
-            form.Location = LoadPos();
-            try { form.Icon = SystemIcons.Application; } catch { }
-
-            var f9 = UiFont(9f, false);
-
-            btnPlay = MakeBtn("播放", 12, 10, 74, 32, C_ACCENT);
-            btnStop = MakeBtn("停止", 92, 10, 58, 32, C_PANEL);
-            btnReplay = MakeBtn("重听", 156, 10, 58, 32, C_PANEL);
-            btnList = MakeBtn("列表", 220, 10, 58, 32, C_PANEL);
-            btnFile = MakeBtn("文件", 284, 10, 58, 32, C_PANEL);
-
-            btnPlay.Click += delegate { DoToggle(); };
-            btnStop.Click += delegate { Http("/stop", "POST", "{}"); };
-            btnReplay.Click += delegate { Http("/seek", "POST", "{\"pos\":0}"); Http("/resume", "POST", "{}"); };
-            btnList.Click += delegate { PlaylistForm.ShowForm(); };
-            btnFile.Click += delegate { PickFile(); };
-
-            lblTitle = new Label();
-            lblTitle.Bounds = new Rectangle(350, 10, 212, 32);
-            lblTitle.Font = f9;
-            lblTitle.ForeColor = C_TEXT;
-            lblTitle.BackColor = Color.Transparent;
-            lblTitle.TextAlign = ContentAlignment.MiddleLeft;
-            lblTitle.AutoEllipsis = true;
-            lblTitle.Text = "等待播放";
-            form.Controls.Add(lblTitle);
-
-            // 右上角：最小化到任务栏 / 收进托盘
-            var btnMin = MakeBtn("—", 578, 8, 28, 26, C_PANEL);
-            var btnClose = MakeBtn("×", 610, 8, 26, 26, C_PANEL);
-            btnMin.Font = UiFont(10f, true);
-            btnClose.Font = UiFont(10f, true);
-            btnMin.Click += delegate { form.WindowState = FormWindowState.Minimized; };
-            btnClose.Click += delegate { HideToTray(); };
-
-            prog = new Progress2();
-            prog.Bounds = new Rectangle(12, 49, W - 24, 12);
-            prog.SeekRequested += delegate(double ratio)
-            {
-                if (lastDur <= 0) return;
-                double t = ratio * lastDur;
-                Http("/seek", "POST", "{\"pos\":" + t.ToString("F2", CultureInfo.InvariantCulture) + "}");
-            };
-            form.Controls.Add(prog);
-
-            lblTime = new Label();
-            lblTime.Bounds = new Rectangle(12, 60, 150, 20);
-            lblTime.Font = UiFont(9f, false);
-            lblTime.ForeColor = C_DIM;
-            lblTime.BackColor = Color.Transparent;
-            lblTime.Text = "00:00 / 00:00";
-            form.Controls.Add(lblTime);
-
-            var volTag = new Label();
-            volTag.Bounds = new Rectangle(472, 63, 36, 20);
-            volTag.Font = f9;
-            volTag.ForeColor = C_DIM;
-            volTag.BackColor = Color.Transparent;
-            volTag.Text = "音量";
-            form.Controls.Add(volTag);
-
-            volSlider = new Slider();
-            volSlider.Bounds = new Rectangle(510, 58, 118, 22);
-            volSlider.Minimum = 0;
-            volSlider.Maximum = 100;
-            volSlider.Value = 100;
-            volSlider.ValueChanged += delegate
-            {
-                Http("/volume", "POST", "{\"value\":" + volSlider.Value + "}");
-            };
-            form.Controls.Add(volSlider);
-
-            lblTip = new Label();
-            lblTip.Bounds = new Rectangle(12, 88, 150, 24);
-            lblTip.Font = f9;
-            lblTip.ForeColor = C_DIM;
-            lblTip.BackColor = Color.Transparent;
-            lblTip.Text = "连接中";
-            form.Controls.Add(lblTip);
-
-            selVoice = new Selector();
-            selVoice.Bounds = new Rectangle(168, 88, 158, 24);
-            selVoice.Items = VoiceNames;
-            selVoice.ValueChanged += delegate { SaveConfig(); };
-            form.Controls.Add(selVoice);
-
-            selRate = new Selector();
-            selRate.Bounds = new Rectangle(334, 88, 78, 24);
-            selRate.Items = RateValues;
-            selRate.ValueChanged += delegate { SaveConfig(); };
-            form.Controls.Add(selRate);
-
-            LoadConfig();
-
-            form.MouseDown += OnDragStart;
-            form.MouseMove += OnDragMove;
-            form.MouseUp += delegate { dragging = false; };
-            lblTitle.MouseDown += OnDragStart;
-            lblTitle.MouseMove += OnDragMove;
-            lblTitle.MouseUp += delegate { dragging = false; };
-
-            form.Move += delegate { if (form.WindowState == FormWindowState.Normal) SavePos(); };
-            form.FormClosing += delegate(object s, FormClosingEventArgs e)
-            {
-                if (!closingToTray)
-                {
-                    e.Cancel = true;
-                    HideToTray();
-                }
-            };
-
-            BuildTray();
-
-            tick = new System.Windows.Forms.Timer();
-            tick.Interval = 400;
-            tick.Tick += delegate { Poll(); };
-            tick.Start();
-
-            form.Shown += delegate
-            {
-                form.WindowState = FormWindowState.Normal;
-                form.Activate();
-                ThreadPool.QueueUserWorkItem(delegate { EnsureService(); });
-            };
-        }
-
-        static FlatBtn MakeBtn(string text, int x, int y, int w, int h, Color fill)
-        {
-            var b = new FlatBtn();
-            b.Text = text;
-            b.Bounds = new Rectangle(x, y, w, h);
-            b.Font = UiFont(9f, false);
-            b.FillColor = fill;
-            b.TextColor = C_TEXT;
-            b.Radius = 6;
-            form.Controls.Add(b);
-            return b;
-        }
-
-        static void BuildTray()
-        {
-            tray = new NotifyIcon();
-            try { tray.Icon = SystemIcons.Application; } catch { }
-            tray.Text = "朗读控制条";
-            tray.Visible = true;
-            tray.DoubleClick += delegate { Restore(); };
-
-            var menu = new ContextMenuStrip();
-            menu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuTable());
-            menu.BackColor = C_PANEL;
-            menu.ForeColor = C_TEXT;
-            menu.ShowImageMargin = false;
-
-            var miShow = new ToolStripMenuItem("显示控制条");
-            miShow.ForeColor = C_TEXT;
-            miShow.Click += delegate { Restore(); };
-
-            var miMin = new ToolStripMenuItem("最小化到任务栏");
-            miMin.ForeColor = C_TEXT;
-            miMin.Click += delegate { Restore(); form.WindowState = FormWindowState.Minimized; };
-
-            var miExit = new ToolStripMenuItem("退出");
-            miExit.ForeColor = C_TEXT;
-            miExit.Click += delegate
-            {
-                closingToTray = true;
-                if (tray != null) { tray.Visible = false; tray.Dispose(); }
-                Application.Exit();
-            };
-
-            menu.Items.Add(miShow);
-            menu.Items.Add(miMin);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(miExit);
-            tray.ContextMenuStrip = menu;
-        }
-
-        static void HideToTray()
-        {
-            form.Hide();
-            if (tray != null && !tray.Visible) tray.Visible = true;
-        }
-
-        static void Restore()
-        {
-            if (!form.Visible) form.Show();
-            form.ShowInTaskbar = true;
-            form.WindowState = FormWindowState.Normal;
-            form.Activate();
-            form.BringToFront();
-        }
-
-        static void OnDragStart(object s, MouseEventArgs e)
-        {
-            if (e.Button != MouseButtons.Left) return;
-            dragging = true;
-            dragOffset = form.PointToClient(((Control)s).PointToScreen(e.Location));
-        }
-
-        static void OnDragMove(object s, MouseEventArgs e)
-        {
-            if (!dragging) return;
-            Point screen = ((Control)s).PointToScreen(e.Location);
-            form.Location = new Point(screen.X - dragOffset.X, screen.Y - dragOffset.Y);
-        }
-
-        static void DoToggle()
-        {
-            Http("/toggle", "POST", "{}");
-            Thread.Sleep(100);
-            Poll();
-        }
-
-        static void Poll()
-        {
-            var st = GetStatus();
-            if (st == null)
-            {
-                lblTip.Text = "服务未启动";
-                lblTip.ForeColor = ColorTranslator.FromHtml("#E06060");
-                if (!serviceStarted) { serviceStarted = true; ThreadPool.QueueUserWorkItem(delegate { EnsureService(); }); }
-                return;
-            }
-            serviceStarted = true;
-
-            string state = S(st, "state");
-            string title = S(st, "title");
-            double pos = D(st, "pos");
-            double dur = D(st, "dur");
-            int vol = (int)D(st, "volume");
-
-            lastPos = pos;
-            lastDur = dur;
-
-            if (!string.IsNullOrEmpty(title)) lblTitle.Text = title;
-            lblTime.Text = Fmt(pos) + " / " + Fmt(dur);
-
-            if (dur > 0)
-            {
-                double ratio = pos / dur;
-                if (ratio < 0) ratio = 0;
-                if (ratio > 1) ratio = 1;
-                if (!prog.Dragging) prog.Ratio = ratio;
-            }
-            else if (!prog.Dragging) prog.Ratio = 0;
-
-            if (state == "playing")
-            {
-                btnPlay.Text = "暂停";
-                btnPlay.FillColor = C_ACCENT;
-                lblTip.Text = "● 正在朗读";
-                lblTip.ForeColor = C_ACCENT;
-            }
-            else if (state == "paused")
-            {
-                btnPlay.Text = "继续";
-                btnPlay.FillColor = C_GREEN;
-                lblTip.Text = "● 已暂停";
-                lblTip.ForeColor = C_GREEN;
-            }
-            else
-            {
-                btnPlay.Text = "播放";
-                btnPlay.FillColor = C_PANEL;
-                lblTip.Text = state == "ended" ? "○ 播放结束" : "○ 空闲";
-                lblTip.ForeColor = C_DIM;
-            }
-            btnPlay.Invalidate();
-
-            if (!volSlider.Dragging && volSlider.Value != vol)
-            {
-                if (vol < volSlider.Minimum) vol = volSlider.Minimum;
-                if (vol > volSlider.Maximum) vol = volSlider.Maximum;
-                volSlider.SetValueSilent(vol);
-            }
-        }
-
-        static string Fmt(double sec)
-        {
-            if (sec < 0) sec = 0;
-            int m = (int)(sec / 60);
-            int s = (int)(sec % 60);
-            return string.Format("{0:00}:{1:00}", m, s);
-        }
-
-        static void LoadConfig()
-        {
-            string voice = "zh-CN-YunxiNeural";
-            string rate = "+0%";
-            try
-            {
-                if (File.Exists(cfgPath))
-                {
-                    var ser = new JavaScriptSerializer();
-                    var d = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath, Encoding.UTF8));
-                    if (d != null)
-                    {
-                        if (d.ContainsKey("voice") && d["voice"] != null) voice = Convert.ToString(d["voice"]);
-                        if (d.ContainsKey("rate") && d["rate"] != null) rate = Convert.ToString(d["rate"]);
-                    }
-                }
-            }
-            catch { }
-
-            int vi = Array.IndexOf(VoiceIds, voice);
-            if (vi < 0) vi = 0;
-            int ri = Array.IndexOf(RateValues, rate);
-            if (ri < 0) ri = 3;
-
-            loadingConfig = true;
-            selVoice.SelectedIndex = vi;
-            selRate.SelectedIndex = ri;
-            loadingConfig = false;
-            selVoice.Invalidate();
-            selRate.Invalidate();
-        }
-
-        static void SaveConfig()
-        {
-            if (loadingConfig) return;
-            if (selVoice.SelectedIndex < 0 || selRate.SelectedIndex < 0) return;
-            var d = new Dictionary<string, object>();
-            d["voice"] = VoiceIds[selVoice.SelectedIndex];
-            d["rate"] = RateValues[selRate.SelectedIndex];
-            try
-            {
-                var ser = new JavaScriptSerializer();
-                File.WriteAllText(cfgPath, ser.Serialize(d), new UTF8Encoding(false));
-            }
-            catch { }
-        }
-
-        static Point LoadPos()
-        {
-            try
-            {
-                if (File.Exists(posPath))
-                {
-                    var t = File.ReadAllText(posPath);
-                    var ms = Regex.Matches(t, @"-?\d+");
-                    if (ms.Count >= 2)
-                    {
-                        int x = int.Parse(ms[0].Value);
-                        int y = int.Parse(ms[1].Value);
-                        var wa0 = Screen.PrimaryScreen.WorkingArea;
-                        if (x > -50 && x < wa0.Right && y > -20 && y < wa0.Bottom)
-                        {
-                            if (x + W > wa0.Right - 4) x = wa0.Right - W - 4;
-                            if (y + H > wa0.Bottom - 4) y = wa0.Bottom - H - 4;
-                            if (x < 0) x = 0;
-                            if (y < 0) y = 0;
-                            return new Point(x, y);
-                        }
-                    }
-                }
-            }
-            catch { }
-            var wa = Screen.PrimaryScreen.WorkingArea;
-            return new Point((wa.Width - W) / 2, wa.Bottom - 150);
-        }
-
-        static void SavePos()
-        {
-            try
-            {
-                var p = form.Location;
-                File.WriteAllText(posPath, "{\"x\":" + p.X + ",\"y\":" + p.Y + "}", new UTF8Encoding(false));
-            }
-            catch { }
-        }
-
-        static void EnsureService()
-        {
-            if (Http("/status") != null) return;
-            if (!File.Exists(pyw) || !File.Exists(svcScript)) return;
-            try
-            {
-                var psi = new ProcessStartInfo(pyw, "\"" + svcScript + "\"");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-                Process.Start(psi);
-            }
-            catch { }
-            for (int i = 0; i < 24; i++)
-            {
-                Thread.Sleep(250);
-                if (Http("/status") != null) return;
-            }
-        }
-
-        // ---------- 朗读入口 ----------
-
-        static void PickFile()
-        {
-            var dlg = new OpenFileDialog();
-            dlg.Title = "选择要朗读的文件";
-            dlg.Filter = "文本与文档|*.txt;*.md;*.markdown;*.docx;*.doc;*.log;*.csv;*.json;*.srt|所有文件|*.*";
-            dlg.CheckFileExists = true;
-            if (dlg.ShowDialog(form) == DialogResult.OK)
-                PlayFile(dlg.FileName);
-        }
-
-        public static void PlayText(string text, string title)
-        {
-            if (string.IsNullOrEmpty(text)) return;
-            try
-            {
-                string tmp = Path.Combine(Path.GetTempPath(), "tts_bar_input.txt");
-                File.WriteAllText(tmp, text, new UTF8Encoding(false));
-                LaunchSpeak("--input \"" + tmp + "\" --title \"" + Safe(title) + "\"");
-            }
-            catch { }
-        }
-
-        public static void PlayFile(string path)
-        {
-            try { LaunchSpeak("--file \"" + path + "\""); }
-            catch { }
-        }
-
-        static void LaunchSpeak(string args)
-        {
-            string pywExe = Path.Combine(root, "python", "pythonw.exe");
-            string speak = Path.Combine(binDir, "speak.py");
-            if (!File.Exists(pywExe) || !File.Exists(speak)) return;
-            var psi = new ProcessStartInfo(pywExe, "\"" + speak + "\" " + args);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.WindowStyle = ProcessWindowStyle.Hidden;
-            Process.Start(psi);
-        }
-
-        static string Safe(string s)
-        {
-            return (s ?? "").Replace("\"", "").Replace("\r", " ").Replace("\n", " ");
-        }
-
-        static string Http(string path, string method, string body)
+        public static string Http(string path, string method, string body)
         {
             try
             {
@@ -578,9 +111,9 @@ namespace TtsBar
             catch { return null; }
         }
 
-        static string Http(string path) { return Http(path, "GET", null); }
+        public static string Http(string path) { return Http(path, "GET", null); }
 
-        static Dictionary<string, object> GetStatus()
+        public static Dictionary<string, object> GetStatus()
         {
             var s = Http("/status");
             if (string.IsNullOrEmpty(s)) return null;
@@ -592,338 +125,850 @@ namespace TtsBar
             catch { return null; }
         }
 
-        static string S(Dictionary<string, object> d, string k)
+        public static string S(Dictionary<string, object> d, string k)
         {
             object v;
             if (d == null || !d.TryGetValue(k, out v) || v == null) return "";
             return Convert.ToString(v);
         }
 
-        static double D(Dictionary<string, object> d, string k)
+        public static double D(Dictionary<string, object> d, string k)
         {
             object v;
             if (d == null || !d.TryGetValue(k, out v) || v == null) return 0;
             try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); }
             catch { return 0; }
         }
-    }
 
-    // ---------------- 自绘控件 ----------------
-
-    class FlatBtn : Control
-    {
-        public Color FillColor = ColorTranslator.FromHtml("#2D2F34");
-        public Color TextColor = ColorTranslator.FromHtml("#E8E8EA");
-        public int Radius = 6;
-        bool hover;
-
-        public FlatBtn()
+        public static void LaunchSpeak(string args)
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
-                     ControlStyles.SupportsTransparentBackColor, true);
-            Cursor = Cursors.Hand;
-            BackColor = Color.Transparent;
+            string pywExe = Path.Combine(Root, "python", "pythonw.exe");
+            string speak = Path.Combine(BinDir, "speak.py");
+            if (!File.Exists(pywExe) || !File.Exists(speak)) return;
+            var psi = new ProcessStartInfo(pywExe, "\"" + speak + "\" " + args);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            Process.Start(psi);
         }
 
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
-
-        protected override void OnPaint(PaintEventArgs e)
+        public static string Safe(string s)
         {
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            var r = new Rectangle(0, 0, Width - 1, Height - 1);
-            var fill = hover ? Lighten(FillColor, 14) : FillColor;
-            using (var path = Draw.Rounded(r, Radius))
-            using (var b = new SolidBrush(fill))
-                g.FillPath(b, path);
-            TextRenderer.DrawText(g, Text, Font, r, TextColor,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            return (s ?? "").Replace("\"", "").Replace("\r", " ").Replace("\n", " ");
         }
 
-        static Color Lighten(Color c, int d)
+        /// <summary>正文指纹，用作合成缓存的键：同一段内容第二次点就直接播，不再等合成</summary>
+        public static string Md5(string s)
         {
-            return Color.FromArgb(c.A, Math.Min(255, c.R + d), Math.Min(255, c.G + d), Math.Min(255, c.B + d));
-        }
-    }
-
-    class Selector : Control
-    {
-        public string[] Items = new string[0];
-        public int SelectedIndex = -1;
-        public event EventHandler ValueChanged;
-        bool hover;
-
-        public Selector()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
-                     ControlStyles.SupportsTransparentBackColor, true);
-            Cursor = Cursors.Hand;
-            BackColor = Color.Transparent;
-            Font = Program.UiFont(9f, false);
-        }
-
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            var r = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (var path = Draw.Rounded(r, 5))
-            using (var b = new SolidBrush(hover ? ColorTranslator.FromHtml("#383B42") : Program.C_PANEL))
-                g.FillPath(b, path);
-
-            var textRect = new Rectangle(8, 0, Width - 26, Height);
-            string txt = (SelectedIndex >= 0 && SelectedIndex < Items.Length) ? Items[SelectedIndex] : "";
-            TextRenderer.DrawText(g, txt, Font, textRect, Program.C_TEXT,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-
-            int cx = Width - 12, cy = Height / 2;
-            using (var b = new SolidBrush(Program.C_DIM))
+            try
             {
-                g.FillPolygon(b, new Point[] {
-                    new Point(cx - 4, cy - 2),
-                    new Point(cx + 4, cy - 2),
-                    new Point(cx, cy + 3)
-                });
+                using (var md5 = System.Security.Cryptography.MD5.Create())
+                {
+                    byte[] h = md5.ComputeHash(Encoding.UTF8.GetBytes(s ?? ""));
+                    var sb = new StringBuilder(h.Length * 2);
+                    foreach (byte b in h) sb.Append(b.ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+    }
+
+    partial class MainForm : Form
+    {
+        // 基准尺寸（scale = 1.0 时的像素）
+        const int W = 640;
+        const int BAR_H = 126;
+        const int LIST_H = 280;
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        FlatBtn btnPlay, btnStop, btnReplay, btnList, btnFile;
+        FlatBtn btnMin, btnClose;
+        FlatBtn btnClip, btnItemPlay, btnDel, btnClear;
+        Label lblTitle, lblTime, lblTip, lblCount;
+        Progress2 prog;
+        Slider volSlider;
+        Selector selVoice, selRate;
+        ListBox box;
+        NotifyIcon tray;
+
+        List<PlayItem> items = new List<PlayItem>();
+
+        string storePath, cfgPath, posPath, synthStatePath;
+
+        double scale = 1.0;
+        bool expanded, listOnTop;
+        int curListH;
+
+        bool dragging, resizing, layingOut, polling, loadingConfig, closingToTray;
+        Point dragOffset, resizeStart;
+        double resizeStartScale;
+
+        double lastPos, lastDur;
+        bool serviceStarted;
+        DateTime lastPlayClick = DateTime.MinValue;
+
+        static readonly string[] VoiceIds = {
+            "zh-CN-YunxiNeural", "zh-CN-YunjianNeural", "zh-CN-YunyangNeural", "zh-CN-YunxiaNeural",
+            "zh-CN-XiaoxiaoNeural", "zh-CN-XiaoyiNeural", "zh-CN-liaoning-XiaobeiNeural",
+            "zh-CN-shaanxi-XiaoniNeural", "zh-HK-HiuMaanNeural", "zh-TW-HsiaoChenNeural",
+            "en-US-AriaNeural", "en-US-GuyNeural"
+        };
+        static readonly string[] VoiceNames = {
+            "云希·男声自然", "云健·男声浑厚", "云扬·男声播报", "云夏·男声少年",
+            "晓晓·女声亲切", "晓伊·女声活泼", "晓北·东北女声",
+            "晓妮·陕西女声", "曉曼·粤语女声", "曉臻·台湾女声",
+            "Aria·英文女声", "Guy·英文男声"
+        };
+        static readonly string[] RateValues = { "-30%", "-20%", "-10%", "+0%", "+10%", "+15%", "+20%", "+30%", "+50%" };
+
+        public MainForm()
+        {
+            storePath = Path.Combine(Program.BinDir, "playlist.json");
+            cfgPath = Path.Combine(Program.BinDir, "config.json");
+            posPath = Path.Combine(Program.BinDir, "bar_pos.json");
+            synthStatePath = Path.Combine(Program.BinDir, "synth_state.json");
+
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            DoubleBuffered = true;
+            BackColor = Program.C_BG;
+            Text = "朗读控制条";
+            TopMost = true;
+            ShowInTaskbar = true;
+            MaximizeBox = false;
+
+            BuildControls();
+            LoadConfig();
+            LoadStore();
+
+            Location = LoadPos();
+            ApplyLayout();
+            ApplyRounded();
+
+            Shown += delegate
+            {
+                WindowState = FormWindowState.Normal;
+                Activate();
+                ThreadPool.QueueUserWorkItem(delegate { EnsureService(); });
+            };
+        }
+
+        // ---------------- 缩放辅助 ----------------
+
+        int S(int v) { return (int)Math.Round(v * scale); }
+        float Sf(float v) { return (float)(v * scale); }
+        Rectangle R(int x, int y, int w, int h, int off)
+        {
+            return new Rectangle(S(x), S(y) + off, S(w), S(h));
+        }
+
+        // ---------------- 界面构建 ----------------
+
+        void BuildControls()
+        {
+            btnPlay = MkBtn("播放", Program.C_ACCENT, 9f);
+            btnStop = MkBtn("停止", Program.C_PANEL, 9f);
+            btnReplay = MkBtn("重听", Program.C_PANEL, 9f);
+            btnList = MkBtn("列表", Program.C_PANEL, 9f);
+            btnFile = MkBtn("文件", Program.C_PANEL, 9f);
+
+            btnPlay.Click += delegate { DoToggle(); };
+            btnStop.Click += delegate { Program.Http("/stop", "POST", "{}"); };
+            btnReplay.Click += delegate
+            {
+                Program.Http("/seek", "POST", "{\"pos\":0}");
+                Program.Http("/resume", "POST", "{}");
+            };
+            btnList.Click += delegate { ToggleList(); };
+            btnFile.Click += delegate { PickFile(); };
+
+            btnMin = MkBtn("—", Program.C_PANEL, 10f);
+            btnClose = MkBtn("×", Program.C_PANEL, 10f);
+            btnMin.Click += delegate { WindowState = FormWindowState.Minimized; };
+            btnClose.Click += delegate { HideToTray(); };
+
+            lblTitle = new Label();
+            lblTitle.Font = Program.UiFont(9f, false);
+            lblTitle.ForeColor = Program.C_TEXT;
+            lblTitle.BackColor = Color.Transparent;
+            lblTitle.TextAlign = ContentAlignment.MiddleLeft;
+            lblTitle.AutoEllipsis = true;
+            lblTitle.Text = "等待播放";
+            Controls.Add(lblTitle);
+
+            prog = new Progress2();
+            prog.SeekRequested += delegate(double ratio)
+            {
+                if (lastDur <= 0) return;
+                double t = ratio * lastDur;
+                Program.Http("/seek", "POST", "{\"pos\":" + t.ToString("F2", CultureInfo.InvariantCulture) + "}");
+            };
+            Controls.Add(prog);
+
+            lblTime = new Label();
+            lblTime.Font = Program.UiFont(9f, false);
+            lblTime.ForeColor = Program.C_DIM;
+            lblTime.BackColor = Color.Transparent;
+            lblTime.Text = "00:00 / 00:00";
+            Controls.Add(lblTime);
+
+            var volTag = new Label();
+            volTag.Text = "音量";
+            volTag.Font = Program.UiFont(9f, false);
+            volTag.ForeColor = Program.C_DIM;
+            volTag.BackColor = Color.Transparent;
+            volTag.Name = "volTag";
+            Controls.Add(volTag);
+
+            volSlider = new Slider();
+            volSlider.Minimum = 0;
+            volSlider.Maximum = 100;
+            volSlider.Value = 100;
+            volSlider.ValueChanged += delegate
+            {
+                Program.Http("/volume", "POST", "{\"value\":" + volSlider.Value + "}");
+            };
+            Controls.Add(volSlider);
+
+            lblTip = new Label();
+            lblTip.Font = Program.UiFont(9f, false);
+            lblTip.ForeColor = Program.C_DIM;
+            lblTip.BackColor = Color.Transparent;
+            lblTip.AutoEllipsis = true;
+            lblTip.Text = "连接中";
+            Controls.Add(lblTip);
+
+            selVoice = new Selector();
+            selVoice.Items = VoiceNames;
+            selVoice.ValueChanged += delegate { SaveConfig(); };
+            Controls.Add(selVoice);
+
+            selRate = new Selector();
+            selRate.Items = RateValues;
+            selRate.ValueChanged += delegate { SaveConfig(); };
+            Controls.Add(selRate);
+
+            // ----- 列表区 -----
+            lblCount = new Label();
+            lblCount.Font = Program.UiFont(8.5f, false);
+            lblCount.ForeColor = Program.C_DIM;
+            lblCount.BackColor = Program.C_BG2;
+            lblCount.TextAlign = ContentAlignment.MiddleRight;
+            lblCount.Visible = false;
+            Controls.Add(lblCount);
+
+            box = new ListBox();
+            box.BackColor = Program.C_BG2;
+            box.ForeColor = Program.C_TEXT;
+            box.BorderStyle = BorderStyle.None;
+            box.DrawMode = DrawMode.OwnerDrawFixed;
+            box.Font = Program.UiFont(9f, false);
+            box.DrawItem += DrawRow;
+            box.DoubleClick += delegate { PlaySelected(); };
+            box.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter) { PlaySelected(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Delete) { DeleteSelected(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Escape) { ToggleList(); e.Handled = true; }
+            };
+            box.Visible = false;
+            Controls.Add(box);
+
+            btnClip = MkBtn("添加剪贴板", Program.C_PANEL, 9f);
+            btnItemPlay = MkBtn("播放", Program.C_PANEL, 9f);
+            btnDel = MkBtn("删除", Program.C_PANEL, 9f);
+            btnClear = MkBtn("清空", Program.C_PANEL, 9f);
+            btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = false;
+
+            btnClip.Click += delegate { AddClipboard(true); };
+            btnItemPlay.Click += delegate { PlaySelected(); };
+            btnDel.Click += delegate { DeleteSelected(); };
+            btnClear.Click += delegate { ClearAll(); };
+
+            MouseDown += OnFormMouseDown;
+            MouseMove += OnFormMouseMove;
+            MouseUp += delegate { dragging = false; resizing = false; };
+            lblTitle.MouseDown += OnFormMouseDown;
+            lblTitle.MouseMove += OnFormMouseMove;
+            lblTitle.MouseUp += delegate { dragging = false; resizing = false; };
+
+            MouseWheel += OnWheel;
+
+            Move += delegate { if (WindowState == FormWindowState.Normal && !expanded) SavePos(); };
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            {
+                if (!closingToTray)
+                {
+                    e.Cancel = true;
+                    HideToTray();
+                }
+            };
+
+            BuildTray();
+
+            var tick = new System.Windows.Forms.Timer();
+            tick.Interval = 400;
+            tick.Tick += delegate { Poll(); };
+            tick.Start();
+        }
+
+        FlatBtn MkBtn(string text, Color fill, float fs)
+        {
+            var b = new FlatBtn();
+            b.Text = text;
+            b.Font = Program.UiFont(9f, false);
+            b.FillColor = fill;
+            b.TextColor = Program.C_TEXT;
+            b.Radius = 6;
+            b.BaseFontSize = fs;
+            Controls.Add(b);
+            return b;
+        }
+
+        // ---------------- 布局 ----------------
+
+        void ApplyLayout()
+        {
+            if (layingOut) return;
+            layingOut = true;
+            try
+            {
+                int w = S(W);
+                int barH = S(BAR_H);
+
+                // 列表高度跟随缩放，同时不能超出屏幕
+                if (expanded)
+                {
+                    int maxFit = Screen.PrimaryScreen.WorkingArea.Height - barH;
+                    curListH = Math.Min(S(LIST_H), Math.Max(S(140), maxFit));
+                }
+
+                int listH = expanded ? curListH : 0;
+                int off = (expanded && listOnTop) ? listH : 0;
+
+                SuspendLayout();
+                ClientSize = new Size(w, barH + listH);
+
+                float f9 = Sf(9f);
+                btnPlay.Bounds = R(12, 10, 74, 32, off);
+                btnStop.Bounds = R(92, 10, 58, 32, off);
+                btnReplay.Bounds = R(156, 10, 58, 32, off);
+                btnList.Bounds = R(220, 10, 58, 32, off);
+                btnFile.Bounds = R(284, 10, 58, 32, off);
+
+                lblTitle.Bounds = R(350, 10, 214, 32, off);
+                btnMin.Bounds = R(578, 8, 28, 26, off);
+                btnClose.Bounds = R(610, 8, 26, 26, off);
+
+                prog.Bounds = R(12, 49, W - 24, 12, off);
+                lblTime.Bounds = R(12, 60, 150, 20, off);
+
+                var volTag = Controls["volTag"] as Label;
+                if (volTag != null) volTag.Bounds = R(472, 63, 36, 20, off);
+                volSlider.Bounds = R(510, 58, 118, 22, off);
+
+                lblTip.Bounds = R(12, 88, 150, 24, off);
+                selVoice.Bounds = R(168, 88, 158, 24, off);
+                selRate.Bounds = R(334, 88, 78, 24, off);
+
+                // 字体
+                var fBtn = Program.UiFont(f9, false);
+                FlatBtn[] all = { btnPlay, btnStop, btnReplay, btnList, btnFile,
+                                  btnClip, btnItemPlay, btnDel, btnClear };
+                foreach (var b in all)
+                {
+                    b.Font = Program.UiFont(Sf(b.BaseFontSize), false);
+                    b.Radius = Math.Max(3, S(6));
+                }
+                btnMin.Font = Program.UiFont(Sf(10f), true);
+                btnClose.Font = Program.UiFont(Sf(10f), true);
+                btnMin.Radius = Math.Max(3, S(5));
+                btnClose.Radius = Math.Max(3, S(5));
+
+                lblTitle.Font = fBtn;
+                lblTime.Font = fBtn;
+                if (volTag != null) volTag.Font = fBtn;
+                lblTip.Font = fBtn;
+                selVoice.Font = fBtn;
+                selRate.Font = fBtn;
+
+                // 列表区
+                if (expanded && listH > 0)
+                {
+                    int off2 = listOnTop ? 0 : barH;
+                    box.Visible = true;
+                    box.Bounds = new Rectangle(S(10), off2 + S(24), S(W - 20), listH - S(24) - S(52));
+                    box.ItemHeight = Math.Max(S(34), S(52));
+                    box.Font = Program.UiFont(Sf(9f), false);
+
+                    int by = off2 + listH - S(42);
+                    btnClip.Bounds = new Rectangle(S(12), by, S(110), S(32));
+                    btnItemPlay.Bounds = new Rectangle(S(130), by, S(78), S(32));
+                    btnDel.Bounds = new Rectangle(S(216), by, S(70), S(32));
+                    btnClear.Bounds = new Rectangle(S(294), by, S(70), S(32));
+                    lblCount.Bounds = new Rectangle(S(392), by + S(5), S(W - 20 - 392), S(22));
+
+                    btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = true;
+                    lblCount.Visible = true;
+                    lblCount.Font = Program.UiFont(Sf(8.5f), false);
+                    Refresh2();
+                }
+                else
+                {
+                    box.Visible = false;
+                    lblCount.Visible = false;
+                    btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = false;
+                }
+
+                ApplyRounded();
+                Invalidate();
+            }
+            finally
+            {
+                ResumeLayout(true);
+                layingOut = false;
             }
         }
 
-        protected override void OnMouseDown(MouseEventArgs e)
+        void ToggleList()
         {
-            ShowMenu();
-            base.OnMouseDown(e);
+            var wa = Screen.FromPoint(new Point(Left + 10, Top + 10)).WorkingArea;
+            int wantH = S(LIST_H);
+
+            if (!expanded)
+            {
+                int spaceBelow = wa.Bottom - (Top + Height);
+                int spaceAbove = Top - wa.Top;
+                int maxFit = wa.Height - S(BAR_H);
+
+                curListH = Math.Min(wantH, maxFit);
+
+                if (spaceBelow >= curListH)
+                {
+                    listOnTop = false;
+                }
+                else if (spaceAbove >= curListH)
+                {
+                    listOnTop = true;
+                }
+                else
+                {
+                    // 上下都不够，选空间大的一侧并把窗口挪进屏幕
+                    listOnTop = spaceAbove > spaceBelow;
+                    curListH = Math.Max(S(160), Math.Min(curListH, Math.Max(spaceAbove, spaceBelow)));
+                }
+
+                expanded = true;
+                int keepTop = Top;
+                ApplyLayout();
+                if (listOnTop) Top = keepTop - curListH;
+                else Top = keepTop;
+            }
+            else
+            {
+                int keepTop = Top;
+                bool wasOnTop = listOnTop;
+                int oldH = curListH;
+                expanded = false;
+                ApplyLayout();
+                Top = wasOnTop ? keepTop + oldH : keepTop;
+            }
+
+            ClampToScreen();
         }
 
-        void ShowMenu()
+        void ClampToScreen()
         {
+            var wa = Screen.FromControl(this).WorkingArea;
+            int x = Left, y = Top;
+            if (x + Width > wa.Right) x = wa.Right - Width;
+            if (y + Height > wa.Bottom) y = wa.Bottom - Height;
+            if (x < wa.Left) x = wa.Left;
+            if (y < wa.Top) y = wa.Top;
+            if (x != Left || y != Top) { Location = new Point(x, y); }
+        }
+
+        void OnWheel(object sender, MouseEventArgs e)
+        {
+            if ((ModifierKeys & Keys.Control) != Keys.Control) return;
+            double ns = scale + (e.Delta > 0 ? 0.1 : -0.1);
+            SetScale(ns);
+        }
+
+        void SetScale(double ns)
+        {
+            if (ns < 0.8) ns = 0.8;
+            if (ns > 1.5) ns = 1.5;
+            if (Math.Abs(ns - scale) < 0.001) return;
+            scale = Math.Round(ns, 2);
+            ApplyLayout();
+            ClampToScreen();
+            SaveConfig();
+        }
+
+        // ---------------- 拖动 / 缩放 ----------------
+
+        bool OnHandle(int x, int y)
+        {
+            int barH = S(BAR_H);
+            int off = (expanded && listOnTop) ? curListH : 0;
+            return x > Width - S(20) && y > off + barH - S(20) && y < off + barH;
+        }
+
+        void OnFormMouseDown(object s, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            Point p = e.Location;
+            if (s != this)
+            {
+                var c = s as Control;
+                if (c != null) p = PointToClient(c.PointToScreen(e.Location));
+            }
+
+            if (OnHandle(p.X, p.Y))
+            {
+                resizing = true;
+                resizeStart = Control.MousePosition;
+                resizeStartScale = scale;
+                return;
+            }
+            dragging = true;
+            dragOffset = p;
+        }
+
+        void OnFormMouseMove(object s, MouseEventArgs e)
+        {
+            // 左键已经松开就不要再拖，避免状态残留把窗口带跑
+            if (dragging || resizing)
+            {
+                if ((Control.MouseButtons & MouseButtons.Left) == 0)
+                {
+                    dragging = false;
+                    resizing = false;
+                    return;
+                }
+            }
+            if (resizing)
+            {
+                Point now = Control.MousePosition;
+                int d = (now.X - resizeStart.X) + (now.Y - resizeStart.Y);
+                SetScale(resizeStartScale + d / 260.0);
+                return;
+            }
+            if (!dragging) return;
+            Point sp = Control.MousePosition;
+            Location = new Point(sp.X - dragOffset.X, sp.Y - dragOffset.Y);
+        }
+
+        // ---------------- 圆角 ----------------
+
+        void ApplyRounded()
+        {
+            try
+            {
+                // 注意：.NET Framework 未声明 Win10+ 兼容时 Environment.OSVersion 只报 6.2，
+                // 不能靠版本号判断，直接问 DWM 支不支持圆角
+                int pref = 2; // DWMWCP_ROUND
+                int hr = DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
+                if (hr == 0)
+                {
+                    if (Region != null) { Region = null; }
+                    return;
+                }
+            }
+            catch { }
+
+            // 老系统兜底：自己裁圆角
+            try
+            {
+                Region = new Region(Draw.Rounded(
+                    new Rectangle(0, 0, Width, Height), Math.Max(6, S(12))));
+            }
+            catch { }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.Style |= 0x00020000;   // WS_MINIMIZEBOX
+                return cp;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            int barH = S(BAR_H);
+            int off = (expanded && listOnTop) ? curListH : 0;
+
+            if (expanded && curListH > 0)
+            {
+                int off2 = listOnTop ? 0 : barH;
+                using (var b = new SolidBrush(Program.C_BG2))
+                    g.FillRectangle(b, 0, off2, Width, curListH);
+                using (var p = new Pen(ColorTranslator.FromHtml("#33363C")))
+                {
+                    int y = listOnTop ? curListH : barH;
+                    g.DrawLine(p, 0, y, Width, y);
+                }
+                // 列表标题
+                using (var f = Program.UiFont(Sf(8.5f), false))
+                {
+                    TextRenderer.DrawText(g, "播放列表 · 双击条目播放 · 内容保存在本地", f,
+                        new Rectangle(S(14), off2 + S(2), Width - S(120), S(18)),
+                        Program.C_DIM,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
+            }
+
+            // 右下角缩放手柄
+            int hx = Width - S(16);
+            int hy = off + barH - S(16);
+            using (var p = new Pen(ColorTranslator.FromHtml("#4A4D55"), Math.Max(1f, Sf(1.2f))))
+            {
+                for (int i = 1; i <= 3; i++)
+                {
+                    int d = S(4) * i;
+                    g.DrawLine(p, hx + S(12) - d, hy + S(12), hx + S(12), hy + S(12) - d);
+                }
+            }
+        }
+
+        // ---------------- 托盘 ----------------
+
+        void BuildTray()
+        {
+            tray = new NotifyIcon();
+            try { tray.Icon = SystemIcons.Application; } catch { }
+            tray.Text = "朗读控制条";
+            tray.Visible = true;
+            tray.DoubleClick += delegate { Restore(); };
+
             var menu = new ContextMenuStrip();
             menu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuTable());
             menu.BackColor = Program.C_PANEL;
             menu.ForeColor = Program.C_TEXT;
             menu.ShowImageMargin = false;
-            menu.Font = Font;
-            for (int i = 0; i < Items.Length; i++)
+
+            var miShow = new ToolStripMenuItem("显示控制条");
+            miShow.ForeColor = Program.C_TEXT;
+            miShow.Click += delegate { Restore(); };
+
+            var miMin = new ToolStripMenuItem("最小化到任务栏");
+            miMin.ForeColor = Program.C_TEXT;
+            miMin.Click += delegate { Restore(); WindowState = FormWindowState.Minimized; };
+
+            var miExit = new ToolStripMenuItem("退出");
+            miExit.ForeColor = Program.C_TEXT;
+            miExit.Click += delegate
             {
-                int idx = i;
-                var it = new ToolStripMenuItem(Items[i]);
-                it.ForeColor = (i == SelectedIndex) ? Program.C_ACCENT : Program.C_TEXT;
-                it.Click += delegate
-                {
-                    SelectedIndex = idx;
-                    Invalidate();
-                    var h = ValueChanged;
-                    if (h != null) h(this, EventArgs.Empty);
-                };
-                menu.Items.Add(it);
-            }
-            menu.Show(this, new Point(0, Height + 2));
-        }
-    }
+                closingToTray = true;
+                if (tray != null) { tray.Visible = false; tray.Dispose(); }
+                Application.Exit();
+            };
 
-    class Progress2 : Control
-    {
-        public double Ratio;
-        public bool Dragging;
-        public event Action<double> SeekRequested;
-        bool hover;
-
-        public Progress2()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
-                     ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
-            Cursor = Cursors.Hand;
+            menu.Items.Add(miShow);
+            menu.Items.Add(miMin);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(miExit);
+            tray.ContextMenuStrip = menu;
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        void HideToTray()
         {
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            int cy = Height / 2;
-            int th = (hover || Dragging) ? 8 : 6;
+            Hide();
+            if (tray != null && !tray.Visible) tray.Visible = true;
+        }
 
-            using (var b = new SolidBrush(Program.C_TRACK))
-            using (var p = Draw.Rounded(new Rectangle(0, cy - th / 2, Width - 1, th), th / 2))
-                g.FillPath(b, p);
+        void Restore()
+        {
+            if (!Visible) Show();
+            ShowInTaskbar = true;
+            WindowState = FormWindowState.Normal;
+            Activate();
+            BringToFront();
+        }
 
-            double r = Math.Max(0, Math.Min(1, Ratio));
-            int w = (int)((Width - 1) * r);
-            if (w > 2)
+        // ---------------- 配置 ----------------
+
+        void LoadConfig()
+        {
+            string voice = "zh-CN-YunxiNeural";
+            string rate = "+0%";
+            double sc = 1.0;
+            try
             {
-                using (var b = new SolidBrush(Program.C_ACCENT))
-                using (var p = Draw.Rounded(new Rectangle(0, cy - th / 2, w, th), th / 2))
-                    g.FillPath(b, p);
-                if (hover || Dragging)
+                if (File.Exists(cfgPath))
                 {
-                    using (var b = new SolidBrush(Color.White))
-                        g.FillEllipse(b, w - 5, cy - 5, 10, 10);
-                    using (var p = new Pen(Program.C_ACCENT, 1.5f))
-                        g.DrawEllipse(p, w - 5, cy - 5, 10, 10);
+                    var ser = new JavaScriptSerializer();
+                    var d = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath, Encoding.UTF8));
+                    if (d != null)
+                    {
+                        if (d.ContainsKey("voice") && d["voice"] != null) voice = Convert.ToString(d["voice"]);
+                        if (d.ContainsKey("rate") && d["rate"] != null) rate = Convert.ToString(d["rate"]);
+                        if (d.ContainsKey("scale") && d["scale"] != null)
+                        {
+                            try { sc = Convert.ToDouble(d["scale"], CultureInfo.InvariantCulture); } catch { }
+                        }
+                    }
                 }
             }
+            catch { }
+
+            if (sc < 0.8) sc = 0.8;
+            if (sc > 1.5) sc = 1.5;
+            scale = Math.Round(sc, 2);
+
+            int vi = Array.IndexOf(VoiceIds, voice);
+            if (vi < 0) vi = 0;
+            int ri = Array.IndexOf(RateValues, rate);
+            if (ri < 0) ri = 3;
+
+            loadingConfig = true;
+            selVoice.SelectedIndex = vi;
+            selRate.SelectedIndex = ri;
+            loadingConfig = false;
         }
 
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
-
-        protected override void OnMouseDown(MouseEventArgs e)
+        void SaveConfig()
         {
-            if (e.Button == MouseButtons.Left) { Dragging = true; Fire(e.X); }
-            base.OnMouseDown(e);
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            if (Dragging) Fire(e.X);
-            base.OnMouseMove(e);
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            Dragging = false;
-            Invalidate();
-            base.OnMouseUp(e);
-        }
-
-        void Fire(int x)
-        {
-            double r = (double)x / Math.Max(1, Width);
-            if (r < 0) r = 0;
-            if (r > 1) r = 1;
-            Ratio = r;
-            var h = SeekRequested;
-            if (h != null) h(r);
-            Invalidate();
-        }
-    }
-
-    class Slider : Control
-    {
-        public int Minimum = 0;
-        public int Maximum = 100;
-        public int Value = 100;
-        public bool Dragging;
-        public event EventHandler ValueChanged;
-
-        public Slider()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
-                     ControlStyles.SupportsTransparentBackColor, true);
-            Cursor = Cursors.Hand;
-            BackColor = Color.Transparent;
-        }
-
-        public void SetValueSilent(int v)
-        {
-            if (v < Minimum) v = Minimum;
-            if (v > Maximum) v = Maximum;
-            if (Value == v) return;
-            Value = v;
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            int pad = 7;
-            int cy = Height / 2;
-            var trackRect = new Rectangle(pad, cy - 2, Width - pad * 2, 4);
-            using (var b = new SolidBrush(Program.C_TRACK))
-                FillRounded(g, trackRect, 2, b);
-
-            double ratio = (double)(Value - Minimum) / Math.Max(1, Maximum - Minimum);
-            int fillW = (int)((Width - pad * 2) * ratio);
-            if (fillW > 0)
+            if (loadingConfig) return;
+            if (selVoice == null || selRate == null) return;
+            if (selVoice.SelectedIndex < 0 || selRate.SelectedIndex < 0) return;
+            var d = new Dictionary<string, object>();
+            d["voice"] = VoiceIds[selVoice.SelectedIndex];
+            d["rate"] = RateValues[selRate.SelectedIndex];
+            d["scale"] = scale;
+            try
             {
-                using (var b = new SolidBrush(Program.C_ACCENT))
-                    FillRounded(g, new Rectangle(pad, cy - 2, fillW, 4), 2, b);
+                var ser = new JavaScriptSerializer();
+                File.WriteAllText(cfgPath, ser.Serialize(d), new UTF8Encoding(false));
             }
-
-            int kx = pad + fillW;
-            using (var b = new SolidBrush(Color.White))
-                g.FillEllipse(b, kx - 6, cy - 6, 12, 12);
-            using (var p = new Pen(Program.C_ACCENT, 1.5f))
-                g.DrawEllipse(p, kx - 6, cy - 6, 12, 12);
+            catch { }
         }
 
-        static void FillRounded(Graphics g, Rectangle r, int rad, Brush b)
+        Point LoadPos()
         {
-            using (var path = Draw.Rounded(r, rad))
-                g.FillPath(b, path);
+            try
+            {
+                if (File.Exists(posPath))
+                {
+                    var t = File.ReadAllText(posPath);
+                    var ms = Regex.Matches(t, @"-?\d+");
+                    if (ms.Count >= 2)
+                    {
+                        int x = int.Parse(ms[0].Value);
+                        int y = int.Parse(ms[1].Value);
+                        var wa0 = Screen.PrimaryScreen.WorkingArea;
+                        if (x > -50 && x < wa0.Right && y > -20 && y < wa0.Bottom)
+                        {
+                            return new Point(x, y);
+                        }
+                    }
+                }
+            }
+            catch { }
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            return new Point((wa.Width - S(W)) / 2, wa.Bottom - S(BAR_H) - 24);
         }
 
-        void FromX(int x)
+        void SavePos()
         {
-            int pad = 7;
-            int span = Math.Max(1, Width - pad * 2);
-            double ratio = (double)(x - pad) / span;
-            if (ratio < 0) ratio = 0;
-            if (ratio > 1) ratio = 1;
-            int v = Minimum + (int)Math.Round(ratio * (Maximum - Minimum));
-            if (v == Value) return;
-            Value = v;
-            Invalidate();
-            var h = ValueChanged;
-            if (h != null) h(this, EventArgs.Empty);
+            try
+            {
+                var p = Location;
+                File.WriteAllText(posPath, "{\"x\":" + p.X + ",\"y\":" + p.Y + "}", new UTF8Encoding(false));
+            }
+            catch { }
         }
 
-        protected override void OnMouseDown(MouseEventArgs e)
+        void EnsureService()
         {
-            if (e.Button == MouseButtons.Left) { Dragging = true; FromX(e.X); }
-            base.OnMouseDown(e);
+            if (Program.Http("/status") != null) return;
+            string pyw = Path.Combine(Program.Root, "python", "pythonw.exe");
+            string svc = Path.Combine(Program.BinDir, "player_service.py");
+            if (!File.Exists(pyw) || !File.Exists(svc)) return;
+            try
+            {
+                var psi = new ProcessStartInfo(pyw, "\"" + svc + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                Process.Start(psi);
+            }
+            catch { }
+            for (int i = 0; i < 24; i++)
+            {
+                Thread.Sleep(250);
+                if (Program.Http("/status") != null) return;
+            }
         }
 
-        protected override void OnMouseMove(MouseEventArgs e)
+        // ---------------- 播放入口 ----------------
+
+        void DoToggle()
         {
-            if (Dragging) FromX(e.X);
-            base.OnMouseMove(e);
+            if (DateTime.Now - lastPlayClick < TimeSpan.FromMilliseconds(500)) return;
+            lastPlayClick = DateTime.Now;
+            Program.Http("/toggle", "POST", "{}");
+            Thread.Sleep(80);
+            Poll();
         }
 
-        protected override void OnMouseUp(MouseEventArgs e)
+        void PickFile()
         {
-            Dragging = false;
-            base.OnMouseUp(e);
+            var dlg = new OpenFileDialog();
+            dlg.Title = "选择要朗读的文件";
+            dlg.Filter = "文本与文档|*.txt;*.md;*.markdown;*.docx;*.doc;*.log;*.csv;*.json;*.srt|所有文件|*.*";
+            dlg.CheckFileExists = true;
+            if (dlg.ShowDialog(this) == DialogResult.OK)
+                PlayFile(dlg.FileName);
         }
-    }
 
-    class DarkMenuTable : ProfessionalColorTable
-    {
-        public override Color ToolStripDropDownBackground { get { return Program.C_PANEL; } }
-        public override Color ImageMarginGradientBegin { get { return Program.C_PANEL; } }
-        public override Color ImageMarginGradientMiddle { get { return Program.C_PANEL; } }
-        public override Color ImageMarginGradientEnd { get { return Program.C_PANEL; } }
-        public override Color MenuBorder { get { return Program.C_TRACK; } }
-        public override Color MenuItemBorder { get { return Program.C_ACCENT; } }
-        public override Color MenuItemSelected { get { return ColorTranslator.FromHtml("#3C4A5E"); } }
-        public override Color MenuItemSelectedGradientBegin { get { return ColorTranslator.FromHtml("#3C4A5E"); } }
-        public override Color MenuItemSelectedGradientEnd { get { return ColorTranslator.FromHtml("#3C4A5E"); } }
-        public override Color SeparatorDark { get { return Program.C_TRACK; } }
-        public override Color SeparatorLight { get { return Program.C_TRACK; } }
-    }
-
-    static class Draw
-    {
-        public static GraphicsPath Rounded(Rectangle r, int rad)
+        void PlayTextItem(string text, string title)
         {
-            var p = new GraphicsPath();
-            if (rad <= 0) { p.AddRectangle(r); return p; }
-            int d = rad * 2;
-            p.AddArc(r.X, r.Y, d, d, 180, 90);
-            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
+            if (string.IsNullOrEmpty(text)) return;
+            if (DateTime.Now - lastPlayClick < TimeSpan.FromMilliseconds(500)) return;
+            lastPlayClick = DateTime.Now;
+            try
+            {
+                string tmp = Path.Combine(Path.GetTempPath(), "tts_bar_input.txt");
+                File.WriteAllText(tmp, text, new UTF8Encoding(false));
+                Program.LaunchSpeak("--input \"" + tmp + "\" --title \"" + Program.Safe(title)
+                                    + "\" --cache " + Program.Md5(text));
+                lblTip.Text = "● 正在提交…";
+                lblTip.ForeColor = Program.C_ACCENT;
+            }
+            catch { }
         }
+
+        void PlayFile(string path)
+        {
+            if (DateTime.Now - lastPlayClick < TimeSpan.FromMilliseconds(500)) return;
+            lastPlayClick = DateTime.Now;
+
+            AddFileItem(path);
+            string key = "";
+            try
+            {
+                var fi = new FileInfo(path);
+                // 文件内容或修改时间变了才重新合成
+                key = Program.Md5(path + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks);
+            }
+            catch { }
+            Program.LaunchSpeak("--file \"" + path + "\"" + (key.Length > 0 ? " --cache " + key : ""));
+            lblTip.Text = "● 正在读文件…";
+            lblTip.ForeColor = Program.C_ACCENT;
+        }
+
     }
 }
