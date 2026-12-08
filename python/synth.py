@@ -8,13 +8,19 @@
 
 同音色同参数下各段编码一致，帧直接拼接可以被播放器正确识别。
 并发把总耗时从「段数 × 单段耗时」压到「最慢那一段 + 拼接」。
+
+要点：
+- 每次运行使用独立的临时目录，多个合成任务同时跑不会互相踩文件
+- 每完成一段就把进度写进 --state 指定的 json，界面可以显示「合成中 12/66」
 """
 import argparse
 import asyncio
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 
 try:
@@ -22,6 +28,19 @@ try:
 except ImportError:
     print(json.dumps({"ok": False, "error": "edge_tts 未安装"}, ensure_ascii=False))
     sys.exit(1)
+
+
+def write_state(path, obj):
+    """原子写状态文件，界面轮询这个文件拿进度"""
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 
 def split_text(text, max_len=600, min_len=60):
@@ -109,35 +128,41 @@ async def run(args):
     if not chunks:
         return {"ok": False, "error": "没有可合成的文字"}
 
-    os.makedirs(args.tmp, exist_ok=True)
-    for old in os.listdir(args.tmp):
-        if old.startswith("part") and old.endswith(".mp3"):
-            try:
-                os.remove(os.path.join(args.tmp, old))
-            except Exception:
-                pass
+    # 独立临时目录：多个任务同时跑也不会互相删文件
+    base = args.tmp or tempfile.gettempdir()
+    os.makedirs(base, exist_ok=True)
+    tmpdir = tempfile.mkdtemp(prefix="ttsparts_", dir=base)
+
+    total = len(chunks)
+    t0 = time.time()
+    write_state(args.state, {"state": "synth", "done": 0, "total": total,
+                             "elapsed": 0.0, "file": args.output})
 
     sem = asyncio.Semaphore(max(1, args.concurrency))
-    paths = [os.path.join(args.tmp, "part%03d.mp3" % i) for i in range(len(chunks))]
+    paths = [os.path.join(tmpdir, "part%03d.mp3" % i) for i in range(total)]
+    done_count = 0
+    counter_lock = asyncio.Lock()
 
-    t0 = time.time()
-    tasks = [
-        synth_one(c, args.voice, args.rate, args.volume, args.pitch, p, sem, args.proxy)
-        for c, p in zip(chunks, paths)
-    ]
-    await asyncio.gather(*tasks)
-    synth_elapsed = time.time() - t0
+    async def worker(idx, chunk):
+        nonlocal done_count
+        await synth_one(chunk, args.voice, args.rate, args.volume, args.pitch,
+                        paths[idx], sem, args.proxy)
+        async with counter_lock:
+            done_count += 1
+            write_state(args.state, {"state": "synth", "done": done_count, "total": total,
+                                     "elapsed": round(time.time() - t0, 1),
+                                     "file": args.output})
 
-    with open(args.output, "wb") as out:
-        for p in paths:
-            with open(p, "rb") as f:
-                out.write(strip_id3(f.read()))
+    try:
+        await asyncio.gather(*[worker(i, c) for i, c in enumerate(chunks)])
+        synth_elapsed = time.time() - t0
 
-    for p in paths:
-        try:
-            os.remove(p)
-        except Exception:
-            pass
+        with open(args.output, "wb") as out:
+            for p in paths:
+                with open(p, "rb") as f:
+                    out.write(strip_id3(f.read()))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
     size = os.path.getsize(args.output)
     duration = 0.0
@@ -149,7 +174,7 @@ async def run(args):
 
     return {
         "ok": True,
-        "parts": len(chunks),
+        "parts": total,
         "bytes": size,
         "duration": round(duration, 2),
         "elapsed": round(synth_elapsed, 2),
@@ -166,13 +191,11 @@ def main():
     ap.add_argument("--pitch", default="+0Hz")
     ap.add_argument("--max-len", type=int, default=600)
     ap.add_argument("--min-len", type=int, default=60)
-    ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--proxy", default="")
     ap.add_argument("--tmp", default="")
+    ap.add_argument("--state", default="")
     args = ap.parse_args()
-
-    if not args.tmp:
-        args.tmp = os.path.join(os.path.dirname(os.path.abspath(args.output)), "_parts")
 
     try:
         res = asyncio.run(run(args))
