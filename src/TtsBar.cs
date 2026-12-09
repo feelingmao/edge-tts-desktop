@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Management;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -1035,6 +1036,7 @@ namespace TtsBar
                 if (expanded) ToggleList();
                 SavePos();
                 SaveConfig();
+                ShutdownBackend();
                 if (tray != null) { tray.Visible = false; tray.Dispose(); }
                 Application.Exit();
             };
@@ -1397,6 +1399,31 @@ namespace TtsBar
                 Thread.Sleep(250);
                 if (Program.Http("/status") != null) return;
             }
+        }
+
+        // 退出程序时把后端一起收掉：先让播放器停下，再按命令行里的安装目录清掉本工具的
+        // python 进程（服务和合成进程都算），免得关掉控制条之后声音还在后台响
+        void ShutdownBackend()
+        {
+            try { Program.Http("/stop", "POST", "{}"); } catch { }
+            try
+            {
+                var q = new ManagementObjectSearcher(
+                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='python.exe' OR Name='pythonw.exe'");
+                foreach (ManagementBaseObject mo in q.Get())
+                {
+                    string cmd = Convert.ToString(mo["CommandLine"]);
+                    if (string.IsNullOrEmpty(cmd)) continue;
+                    if (cmd.IndexOf(Program.Root, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    try
+                    {
+                        int pid = Convert.ToInt32(mo["ProcessId"]);
+                        Process.GetProcessById(pid).Kill();
+                    }
+                    catch { }
+                }
+            }
+            catch { }
         }
 
         // ---------------- 播放入口 ----------------

@@ -24,6 +24,7 @@ import time
 import socket
 import threading
 import queue
+import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------- 定位便携 Python 的 pywin32 ----------
@@ -410,7 +411,34 @@ def port_busy():
         s.close()
 
 
+def _watch_parent():
+    """控制条一关（哪怕是任务管理器强杀）就自己退，别留个后台服务继续出声"""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        ppid = os.getppid()
+        if ppid <= 0:
+            return
+        while True:
+            time.sleep(1.5)
+            h = k32.OpenProcess(0x00100000, False, ppid)   # SYNCHRONIZE
+            if not h:
+                break
+            code = k32.WaitForSingleObject(h, 0)
+            k32.CloseHandle(h)
+            if code != 0x102:                              # 0x102 = WAIT_TIMEOUT，还活着
+                break
+        subprocess.Popen(["taskkill", "/F", "/T", "/PID", str(os.getpid())],
+                         creationflags=0x08000000,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.0)
+    except Exception:
+        pass
+    os._exit(0)
+
+
 def main():
+    threading.Thread(target=_watch_parent, daemon=True).start()
     if port_busy():
         print("player_service already running on %s:%d" % (HOST, PORT))
         return 0

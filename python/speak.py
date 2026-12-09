@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -184,6 +185,34 @@ def read_clipboard():
     return ""
 
 
+# ---------------- 父进程看护 ----------------
+
+def _watch_parent():
+    """控制条一关（哪怕是任务管理器强杀）就带着自己一起退，别让声音在后台继续响"""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        ppid = os.getppid()
+        if ppid <= 0:
+            return
+        while True:
+            time.sleep(1.5)
+            h = k32.OpenProcess(0x00100000, False, ppid)   # SYNCHRONIZE
+            if not h:
+                break
+            code = k32.WaitForSingleObject(h, 0)
+            k32.CloseHandle(h)
+            if code != 0x102:                              # 0x102 = WAIT_TIMEOUT，还活着
+                break
+        subprocess.Popen(["taskkill", "/F", "/T", "/PID", str(os.getpid())],
+                         creationflags=0x08000000,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.0)
+    except Exception:
+        pass
+    os._exit(0)
+
+
 # ---------------- 配置 / 服务 ----------------
 
 def load_config():
@@ -193,6 +222,14 @@ def load_config():
             cfg.update(json.load(f) or {})
     except Exception:
         pass
+    # config.json 里的 volume 是控制条的播放器音量（0-100 整数），
+    # 而合成增益要的是 "+0%" 这种字符串。同名字段打架时按字符串校验一遍，
+    # 类型不对就退回默认值，否则会把 int 直接塞进子进程参数里。
+    for key, default in (("voice", "zh-CN-YunxiNeural"), ("rate", "+0%"),
+                         ("volume", "+0%"), ("pitch", "+0Hz")):
+        val = cfg.get(key)
+        if not isinstance(val, str) or not val.strip():
+            cfg[key] = default
     return cfg
 
 
@@ -492,6 +529,7 @@ def cleanup_old(days=1):
 
 
 def main():
+    threading.Thread(target=_watch_parent, daemon=True).start()
     ap = argparse.ArgumentParser()
     ap.add_argument("--text")
     ap.add_argument("--input")
