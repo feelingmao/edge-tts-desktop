@@ -23,6 +23,12 @@ namespace TtsBar
         public Color TextColor = ColorTranslator.FromHtml("#E8E8EA");
         public int Radius = 6;
         public float BaseFontSize = 9f;
+        // 0 = 画文字；1 = 最小化的横线；2 = 关闭的叉；3 = 竖排图标
+        public int Glyph = 0;
+        // 按钮自身的不透明度：与控件条底色混合，所以背景再透也能保持清晰
+        public double Alpha = 1.0;
+        // 圆角外的四角由自己铺实色，否则会透出背后的桌面
+        public Color BackFill = Program.C_BG;
         bool hover;
 
         public FlatBtn()
@@ -37,17 +43,64 @@ namespace TtsBar
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
 
+        static Color Mix(Color c, double a)
+        {
+            if (a >= 0.999) return c;
+            if (a < 0) a = 0;
+            Color bg = Program.C_BG;
+            return Color.FromArgb(
+                (int)Math.Round(c.R * a + bg.R * (1 - a)),
+                (int)Math.Round(c.G * a + bg.G * (1 - a)),
+                (int)Math.Round(c.B * a + bg.B * (1 - a)));
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var bg = new SolidBrush(BackFill))
+                g.FillRectangle(bg, ClientRectangle);
             var r = new Rectangle(0, 0, Width - 1, Height - 1);
             var fill = hover ? Lighten(FillColor, 14) : FillColor;
             using (var path = Draw.Rounded(r, Radius))
-            using (var b = new SolidBrush(fill))
+            using (var b = new SolidBrush(Mix(fill, Alpha)))
                 g.FillPath(b, path);
-            TextRenderer.DrawText(g, Text, Font, r, TextColor,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            if (Glyph == 0)
+            {
+                TextRenderer.DrawText(g, Text, Font, r, Mix(TextColor, Alpha),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                return;
+            }
+
+            // 图标用线条自己画，保证最小化和关闭按钮的线宽、长度、位置完全一致
+            Color ink = Mix(TextColor, Math.Max(Alpha, 0.75));
+            int cx = Width / 2, cy = Height / 2;
+            int len = Math.Max(7, (int)(Math.Min(Width, Height) * 0.34));
+            using (var pen = new Pen(ink, Math.Max(1.4f, Height / 18f)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                if (Glyph == 1)
+                {
+                    g.DrawLine(pen, cx - len, cy, cx + len, cy);
+                }
+                else if (Glyph == 2)
+                {
+                    int d = len - 1;
+                    g.DrawLine(pen, cx - d, cy - d, cx + d, cy + d);
+                    g.DrawLine(pen, cx + d, cy - d, cx - d, cy + d);
+                }
+                else if (Glyph == 3)
+                {
+                    // 竖排图标：一个细长的竖框，一眼看出“转成竖版”
+                    int w = Math.Max(5, (int)(Height * 0.30));
+                    int h = Math.Max(9, (int)(Height * 0.52));
+                    using (var p2 = Draw.Rounded(new Rectangle(cx - w / 2, cy - h / 2, w, h), Math.Max(1, w / 4)))
+                        g.DrawPath(pen, p2);
+                    g.DrawLine(pen, cx, cy - h / 2 + 3, cx, cy + h / 2 - 3);
+                }
+            }
         }
 
         static Color Lighten(Color c, int d)
@@ -246,6 +299,10 @@ namespace TtsBar
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // 父窗口背景被亚克力接管，透明控件得不到底色，这里自己铺一层
+            using (var bg = new SolidBrush(Program.C_BG))
+                g.FillRectangle(bg, ClientRectangle);
 
             int pad = Math.Max(5, Height / 4);
             int cy = Height / 2;
