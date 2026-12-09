@@ -25,8 +25,10 @@ namespace TtsBar
         public float BaseFontSize = 9f;
         // 0 = 画文字；1 = 最小化的横线；2 = 关闭的叉；3 = 竖排图标
         public int Glyph = 0;
-        // 按钮自身的不透明度：与控件条底色混合
+        // 按钮自身的不透明度：与控件条底色混合，所以背景再透也能保持清晰
         public double Alpha = 1.0;
+        // 圆角外的四角由自己铺实色，否则会透出背后的桌面
+        public Color BackFill = Program.C_BG;
         bool hover;
 
         public FlatBtn()
@@ -95,6 +97,19 @@ namespace TtsBar
                     using (var p2 = Draw.Rounded(new Rectangle(cx - w / 2, cy - h / 2, w, h), Math.Max(1, w / 4)))
                         g.DrawPath(pen, p2);
                     g.DrawLine(pen, cx, cy - h / 2 + 3, cx, cy + h / 2 - 3);
+                }
+                else if (Glyph == 4)
+                {
+                    // 置顶图钉：上宽下窄的帽 + 一根针，和最小化/关闭同笔宽
+                    int w1 = Math.Max(6, (int)(Width * 0.30));
+                    int hat = cy - Math.Max(5, (int)(Height * 0.28));
+                    int neck = cy - 1;
+                    int tip = cy + Math.Max(8, (int)(Height * 0.30));
+                    g.DrawLine(pen, cx - w1, hat, cx + w1, hat);
+                    g.DrawLine(pen, cx - w1, hat, cx - w1 / 2, neck);
+                    g.DrawLine(pen, cx + w1, hat, cx + w1 / 2, neck);
+                    g.DrawLine(pen, cx - w1 / 2, neck, cx + w1 / 2, neck);
+                    g.DrawLine(pen, cx, neck, cx, tip);
                 }
             }
         }

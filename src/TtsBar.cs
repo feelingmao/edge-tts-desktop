@@ -40,6 +40,8 @@ namespace TtsBar
         public const string ApiBase = "http://127.0.0.1:8765";
 
         public static readonly Color C_BG = ColorTranslator.FromHtml("#1C1D20");
+        // 透明色键：比底色只差一个 B 分量，调色板里别处不用它，挖洞几乎不留色边
+        public static readonly Color C_KEY = ColorTranslator.FromHtml("#1C1D21");
         public static readonly Color C_BG2 = ColorTranslator.FromHtml("#202226");
         public static readonly Color C_PANEL = ColorTranslator.FromHtml("#2D2F34");
         public static readonly Color C_TEXT = ColorTranslator.FromHtml("#E8E8EA");
@@ -178,19 +180,23 @@ namespace TtsBar
     {
         // 基准尺寸（scale = 1.0 时的像素）
         const int W = 640;
-        const int BAR_H = 126;
+        const int BAR_H = 132;
+        const int VW = 172;        // 竖版：贴着浏览器侧边的窄条
+        const int VBAR_H = 364;
         const int LIST_H = 280;
 
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
         FlatBtn btnPlay, btnStop, btnReplay, btnList, btnFile;
-        FlatBtn btnPin, btnAlpha;
+        FlatBtn btnPin, btnRotate;
         FlatBtn btnMin, btnClose;
         FlatBtn btnClip, btnItemPlay, btnDel, btnClear;
         Label lblTitle, lblTime, lblTip, lblCount;
+        Label lblBg;
+        Panel listBg;
         Progress2 prog;
-        Slider volSlider;
+        Slider volSlider, bgSlider;
         Selector selVoice, selRate;
         ListBox box;
         NotifyIcon tray;
@@ -221,8 +227,13 @@ namespace TtsBar
         string lastState = "";
         DateTime lastMediaKey = DateTime.MinValue;
         bool pinned;
-        int opacityPct = 100;
+        bool vertical;            // 竖版排版：贴屏幕侧边，不挡正文
+        int bgAlpha = 55;         // 背景浓度 0-100：整窗分层 alpha，0 时几乎隐形
         DateTime lastPlayClick = DateTime.MinValue;
+
+        // 当前方向下的基准尺寸
+        int BaseW { get { return vertical ? VW : W; } }
+        int BaseH { get { return vertical ? VBAR_H : BAR_H; } }
 
         static readonly string[] VoiceIds = {
             "zh-CN-YunxiNeural", "zh-CN-YunjianNeural", "zh-CN-YunyangNeural", "zh-CN-YunxiaNeural",
@@ -252,6 +263,8 @@ namespace TtsBar
             DoubleBuffered = true;
             BackColor = Program.C_BG;
             Text = "朗读控制条";
+            // 背景交给 DWM 的亚克力做（只透背景，按钮照常清晰），所以窗体自己不再擦底色
+            SetStyle(ControlStyles.Opaque, false);
             // 默认不置顶：只有窗口处于激活状态时才临时浮起，一失焦就让位给别的窗口
             TopMost = false;
             ShowInTaskbar = true;
@@ -270,6 +283,10 @@ namespace TtsBar
                 WindowState = FormWindowState.Normal;
                 Activate();
                 ApplyPin();
+                ClampToScreen();
+                EnsureShadow();
+                ApplyBackdrop();
+                SyncShadow();
                 ThreadPool.QueueUserWorkItem(delegate { EnsureService(); });
             };
 
@@ -318,13 +335,31 @@ namespace TtsBar
 
         void BuildControls()
         {
+            // 列表区的不透明底：单独用面板画，避免窗口自己在亚克力上的绘制被裁剪
+            listBg = new Panel();
+            listBg.BackColor = Program.C_BG2;
+            listBg.Visible = false;
+            listBg.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (var f = Program.UiFont(Sf(8.5f), false))
+                {
+                    string cap = vertical ? "播放列表 · 双击播放" : "播放列表 · 双击条目播放 · 内容保存在本地";
+                    TextRenderer.DrawText(pe.Graphics, cap, f,
+                        new Rectangle(S(14), S(2), listBg.Width - S(120), S(18)), Program.C_DIM,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
+            };
+            Controls.Add(listBg);
+
             btnPlay = MkBtn("播放", Program.C_ACCENT, 9f);
             btnStop = MkBtn("停止", Program.C_PANEL, 9f);
             btnReplay = MkBtn("重听", Program.C_PANEL, 9f);
             btnList = MkBtn("列表", Program.C_PANEL, 9f);
             btnFile = MkBtn("文件", Program.C_PANEL, 9f);
-            btnPin = MkBtn("置顶", Program.C_PANEL, 9f);
-            btnAlpha = MkBtn("100%", Program.C_PANEL, 9f);
+            btnPin = MkBtn("", Program.C_PANEL, 8.5f);
+            btnPin.Glyph = 4;
+            btnRotate = MkBtn("", Program.C_PANEL, 9f);
+            btnRotate.Glyph = 3;
 
             btnPlay.Click += delegate { DoToggle(); };
             btnStop.Click += delegate { Program.Http("/stop", "POST", "{}"); };
@@ -336,10 +371,13 @@ namespace TtsBar
             btnList.Click += delegate { ToggleList(); };
             btnFile.Click += delegate { PickFile(); };
             btnPin.Click += delegate { TogglePin(); };
-            btnAlpha.Click += delegate { CycleAlpha(); };
+            btnRotate.Click += delegate { ToggleVertical(); };
 
-            btnMin = MkBtn("—", Program.C_PANEL, 10f);
-            btnClose = MkBtn("×", Program.C_PANEL, 10f);
+            // 最小化和关闭都用自绘图标，线宽长度一致
+            btnMin = MkBtn("", Program.C_PANEL, 10f);
+            btnMin.Glyph = 1;
+            btnClose = MkBtn("", Program.C_PANEL, 10f);
+            btnClose.Glyph = 2;
             btnMin.Click += delegate { WindowState = FormWindowState.Minimized; };
             btnClose.Click += delegate { HideToTray(); };
 
@@ -386,6 +424,27 @@ namespace TtsBar
                 SaveConfig();
             };
             Controls.Add(volSlider);
+
+            // 背景透明度：只影响 DWM 那层玻璃，按钮不受牵连
+            lblBg = new Label();
+            lblBg.Text = "背景";
+            lblBg.Font = Program.UiFont(8.5f, false);
+            lblBg.ForeColor = Program.C_DIM;
+            lblBg.BackColor = Color.Transparent;
+            Controls.Add(lblBg);
+
+            bgSlider = new Slider();
+            bgSlider.Minimum = 0;    // 允许全透，窗口靠一圈描边还认得出
+            bgSlider.Maximum = 100;
+            bgSlider.Value = bgAlpha;
+            bgSlider.ValueChanged += delegate
+            {
+                bgAlpha = bgSlider.Value;
+                ApplyBackdrop();
+                Invalidate(true);
+                SaveConfig();
+            };
+            Controls.Add(bgSlider);
 
             lblTip = new Label();
             lblTip.Font = Program.UiFont(9f, false);
@@ -451,7 +510,8 @@ namespace TtsBar
 
             MouseWheel += OnWheel;
 
-            Move += delegate { if (WindowState == FormWindowState.Normal && !expanded) SavePos(); };
+            Move += delegate { if (WindowState == FormWindowState.Normal && !expanded) SavePos(); SyncShadow(); };
+            Resize += delegate { SyncShadow(); };
             FormClosing += delegate(object s, FormClosingEventArgs e)
             {
                 if (!closingToTray)
@@ -465,7 +525,7 @@ namespace TtsBar
 
             var tick = new System.Windows.Forms.Timer();
             tick.Interval = 400;
-            tick.Tick += delegate { Poll(); };
+            tick.Tick += delegate { Poll(); SyncShadow(); UpdateAlpha(false); };
             tick.Start();
 
             InstallMediaKeyHook();
@@ -492,14 +552,14 @@ namespace TtsBar
             layingOut = true;
             try
             {
-                int w = S(W);
-                int barH = S(BAR_H);
+                int w = S(BaseW);
+                int barH = S(BaseH);
 
                 // 列表高度跟随缩放，同时不能超出屏幕
                 if (expanded)
                 {
                     int maxFit = Screen.PrimaryScreen.WorkingArea.Height - barH;
-                    curListH = Math.Min(S(LIST_H), Math.Max(S(140), maxFit));
+                    curListH = Math.Min(S(LIST_H), Math.Max(S(150), maxFit));
                 }
 
                 int listH = expanded ? curListH : 0;
@@ -508,85 +568,8 @@ namespace TtsBar
                 SuspendLayout();
                 ClientSize = new Size(w, barH + listH);
 
-                float f9 = Sf(9f);
-                // 顶部按钮统一 54×30、间隔 6，等宽等距
-                int ty = 11;
-                int bw = 50, bh = 30, gap = 5;
-                int bx = 12;
-                btnPlay.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
-                btnStop.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
-                btnReplay.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
-                btnList.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
-                btnFile.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
-                btnPin.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
-                btnAlpha.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
-
-                lblTitle.Bounds = R(bx, ty, W - 12 - bx - 68, bh, off);
-                btnMin.Bounds = R(W - 68, ty, 30, bh, off);
-                btnClose.Bounds = R(W - 34, ty, 30, bh, off);
-
-                prog.Bounds = R(12, 49, W - 24, 12, off);
-                lblTime.Bounds = R(12, 60, 150, 20, off);
-
-                var volTag = Controls["volTag"] as Label;
-                if (volTag != null) volTag.Bounds = R(472, 63, 36, 20, off);
-                volSlider.Bounds = R(510, 58, 118, 22, off);
-
-                lblTip.Bounds = R(12, 88, 150, 24, off);
-                selVoice.Bounds = R(168, 88, 158, 24, off);
-                selRate.Bounds = R(334, 88, 78, 24, off);
-
-                // 字体
-                var fBtn = Program.UiFont(f9, false);
-                FlatBtn[] all = { btnPlay, btnStop, btnReplay, btnList, btnFile, btnPin, btnAlpha,
-                                  btnClip, btnItemPlay, btnDel, btnClear };
-                foreach (var b in all)
-                {
-                    // 顶部 7 个按钮窄一点，字号跟着收，保证 50px 宽也放得下两个字
-                    bool isTop = b == btnPlay || b == btnStop || b == btnReplay || b == btnList
-                              || b == btnFile || b == btnPin || b == btnAlpha;
-                    b.Font = Program.UiFont(Sf(isTop ? 8.5f : b.BaseFontSize), false);
-                    b.Radius = Math.Max(3, S(6));
-                }
-                btnMin.Font = Program.UiFont(Sf(10f), true);
-                btnClose.Font = Program.UiFont(Sf(10f), true);
-                btnMin.Radius = Math.Max(3, S(5));
-                btnClose.Radius = Math.Max(3, S(5));
-
-                lblTitle.Font = fBtn;
-                lblTime.Font = fBtn;
-                if (volTag != null) volTag.Font = fBtn;
-                lblTip.Font = fBtn;
-                selVoice.Font = fBtn;
-                selRate.Font = fBtn;
-
-                // 列表区
-                if (expanded && listH > 0)
-                {
-                    int off2 = listOnTop ? 0 : barH;
-                    box.Visible = true;
-                    box.Bounds = new Rectangle(S(10), off2 + S(24), S(W - 20), listH - S(24) - S(52));
-                    box.ItemHeight = Math.Max(S(34), S(52));
-                    box.Font = Program.UiFont(Sf(9f), false);
-
-                    int by = off2 + listH - S(40);
-                    btnClip.Bounds = new Rectangle(S(12), by, S(110), S(30));
-                    btnItemPlay.Bounds = new Rectangle(S(128), by, S(70), S(30));
-                    btnDel.Bounds = new Rectangle(S(204), by, S(70), S(30));
-                    btnClear.Bounds = new Rectangle(S(280), by, S(70), S(30));
-                    lblCount.Bounds = new Rectangle(S(358), by + S(4), S(W - 20 - 358), S(22));
-
-                    btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = true;
-                    lblCount.Visible = true;
-                    lblCount.Font = Program.UiFont(Sf(8.5f), false);
-                    Refresh2();
-                }
-                else
-                {
-                    box.Visible = false;
-                    lblCount.Visible = false;
-                    btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = false;
-                }
+                if (vertical) LayoutVertical(off, w, barH);
+                else LayoutHorizontal(off, w, barH);
 
                 ApplyRounded();
                 Invalidate();
@@ -595,6 +578,189 @@ namespace TtsBar
             {
                 ResumeLayout(true);
                 layingOut = false;
+            }
+        }
+
+        void StyleBtn(FlatBtn b, float fs)
+        {
+            b.Font = Program.UiFont(Sf(fs), false);
+            b.Radius = Math.Max(3, S(6));
+        }
+
+        // ---------------- 横版：640 × 126 ----------------
+        void LayoutHorizontal(int off, int w, int barH)
+        {
+            int ty = 9, bh = 30, gap = 3, bw = 48;
+            int bx = 12;
+            btnPlay.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+            btnStop.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+            btnReplay.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+            btnList.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+            btnFile.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+
+            lblTitle.Bounds = R(bx + 6, ty, W - 142 - bx - 6, bh, off);
+            lblTitle.TextAlign = ContentAlignment.MiddleLeft;
+
+            // 旋转 / 置顶 / 最小化 / 关闭：等宽 28、间距 4，右端对齐 12
+            btnRotate.Bounds = R(W - 136, ty, 28, bh, off);
+            btnPin.Bounds = R(W - 104, ty, 28, bh, off);
+            btnMin.Bounds = R(W - 72, ty, 28, bh, off);
+            btnClose.Bounds = R(W - 40, ty, 28, bh, off);
+
+            prog.Bounds = R(12, 45, W - 172, 14, off);
+            lblTime.Bounds = R(W - 156, 44, 144, 18, off);
+            lblTime.TextAlign = ContentAlignment.MiddleLeft;
+
+            lblTip.Bounds = R(12, 68, 96, 26, off);
+            selVoice.Bounds = R(114, 68, 192, 26, off);
+            selRate.Bounds = R(312, 68, 88, 26, off);
+
+            // 第四行：音量 / 背景 两组等分，拉条比三组时更长，微调更细
+            int seg = (W - 24) / 2;
+            int tx = 12;
+            var volTag = Controls["volTag"] as Label;
+            if (volTag != null)
+            {
+                volTag.Visible = true;
+                volTag.Bounds = R(tx, 100, 34, 20, off);
+                volTag.Font = Program.UiFont(Sf(8.5f), false);
+            }
+            volSlider.Bounds = R(tx + 36, 98, seg - 44, 20, off);
+            tx += seg;
+            lblBg.Bounds = R(tx, 100, 34, 20, off);
+            bgSlider.Bounds = R(tx + 36, 98, seg - 44, 20, off);
+
+            foreach (var b in new FlatBtn[] { btnPlay, btnStop, btnReplay, btnList, btnFile })
+                StyleBtn(b, 8.5f);
+            StyleBtn(btnPin, 8.5f);
+            StyleBtn(btnRotate, 9f);
+            StyleBtn(btnMin, 10.5f);
+            StyleBtn(btnClose, 10.5f);
+
+            lblTitle.Font = Program.UiFont(Sf(9f), false);
+            lblTime.Font = Program.UiFont(Sf(9f), false);
+            lblTip.Font = Program.UiFont(Sf(9f), false);
+            selVoice.Font = Program.UiFont(Sf(9f), false);
+            selRate.Font = Program.UiFont(Sf(9f), false);
+            lblBg.Font = Program.UiFont(Sf(8.5f), false);
+
+            LayoutList(off, barH);
+        }
+
+        // ---------------- 竖版：172 × 364，贴浏览器侧边用 ----------------
+        void LayoutVertical(int off, int w, int barH)
+        {
+            // 顶部四个纯图标按钮：等宽 26、间距 6，整体居中（172 - 122 = 50，左右各留 25）
+            btnRotate.Bounds = R(25, 8, 26, 24, off);
+            btnPin.Bounds = R(57, 8, 26, 24, off);
+            btnMin.Bounds = R(89, 8, 26, 24, off);
+            btnClose.Bounds = R(121, 8, 26, 24, off);
+
+            int cw = (VW - 20) / 2;
+            // 文件挪到上面一行，播放/暂停改成整行大按钮，竖版里更好点
+            btnFile.Bounds = R(8, 36, cw, 28, off);
+            btnStop.Bounds = R(8 + cw + 4, 36, cw, 28, off);
+            btnReplay.Bounds = R(8, 68, cw, 28, off);
+            btnList.Bounds = R(8 + cw + 4, 68, cw, 28, off);
+            btnPlay.Bounds = R(8, 100, VW - 16, 28, off);
+
+            prog.Bounds = R(8, 138, VW - 16, 14, off);
+            lblTime.Bounds = R(8, 156, VW - 16, 16, off);
+            lblTime.TextAlign = ContentAlignment.MiddleCenter;
+
+            var volTag = Controls["volTag"] as Label;
+            if (volTag != null)
+            {
+                volTag.Visible = true;
+                volTag.Bounds = R(8, 180, 38, 18, off);
+                volTag.Font = Program.UiFont(Sf(8.5f), false);
+            }
+            volSlider.Bounds = R(48, 178, VW - 56, 18, off);
+
+            lblBg.Bounds = R(8, 204, 38, 18, off);
+            bgSlider.Bounds = R(48, 202, VW - 56, 18, off);
+
+            selVoice.Bounds = R(8, 226, VW - 16, 24, off);
+            selRate.Bounds = R(8, 254, VW - 16, 24, off);
+
+            lblTip.Bounds = R(8, 284, VW - 16, 18, off);
+            lblTitle.Bounds = R(8, 306, VW - 16, 22, off);
+            lblTitle.TextAlign = ContentAlignment.MiddleCenter;
+
+            foreach (var b in new FlatBtn[] { btnPlay, btnStop, btnReplay, btnList, btnFile })
+                StyleBtn(b, 8.5f);
+            StyleBtn(btnPin, 8.5f);
+            StyleBtn(btnRotate, 9f);
+            StyleBtn(btnMin, 9.5f);
+            StyleBtn(btnClose, 9.5f);
+
+            lblTitle.Font = Program.UiFont(Sf(8.5f), false);
+            lblTime.Font = Program.UiFont(Sf(9f), false);
+            lblTip.Font = Program.UiFont(Sf(8.5f), false);
+            selVoice.Font = Program.UiFont(Sf(9f), false);
+            selRate.Font = Program.UiFont(Sf(9f), false);
+            lblBg.Font = Program.UiFont(Sf(8.5f), false);
+
+            LayoutList(off, barH);
+        }
+
+        // 列表在两种方向下共用，只是竖版里底部按钮换成两行
+        void LayoutList(int off, int barH)
+        {
+            if (expanded && curListH > 0)
+            {
+                int off2 = listOnTop ? 0 : barH;
+                listBg.Visible = true;
+                listBg.Bounds = new Rectangle(0, off2, S(BaseW), curListH);
+                listBg.SendToBack();
+                box.Visible = true;
+                box.BringToFront();
+                btnClip.BringToFront();
+                btnItemPlay.BringToFront();
+                btnDel.BringToFront();
+                btnClear.BringToFront();
+                lblCount.BringToFront();
+                box.Bounds = new Rectangle(S(10), off2 + S(24), S(BaseW - 20),
+                    curListH - S(24) - S(vertical ? 84 : 56));
+                box.ItemHeight = Math.Max(S(34), S(52));
+                box.Font = Program.UiFont(Sf(9f), false);
+
+                // 竖版底部是两行按钮 + 一行字数统计，要留够 52，否则“共 N 条”被窗口底边切掉
+                int by = off2 + curListH - S(vertical ? 58 : 40);
+                if (vertical)
+                {
+                    int bw2 = (VW - 24) / 2;
+                    btnClip.Bounds = new Rectangle(S(8), by - S(34), S(bw2), S(28));
+                    btnDel.Bounds = new Rectangle(S(8 + bw2 + 4), by - S(34), S(bw2), S(28));
+                    btnItemPlay.Bounds = new Rectangle(S(8), by, S(bw2), S(28));
+                    btnClear.Bounds = new Rectangle(S(8 + bw2 + 4), by, S(bw2), S(28));
+                    lblCount.Bounds = new Rectangle(S(8), by + S(28), S(VW - 16), S(16));
+                }
+                else
+                {
+                    btnClip.Bounds = new Rectangle(S(12), by, S(110), S(30));
+                    btnItemPlay.Bounds = new Rectangle(S(128), by, S(70), S(30));
+                    btnDel.Bounds = new Rectangle(S(204), by, S(70), S(30));
+                    btnClear.Bounds = new Rectangle(S(280), by, S(70), S(30));
+                    lblCount.Bounds = new Rectangle(S(358), by + S(4), S(W - 20 - 358), S(22));
+                }
+
+                btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = true;
+                lblCount.Visible = true;
+                lblCount.Font = Program.UiFont(Sf(8.5f), false);
+                foreach (var b in new FlatBtn[] { btnClip, btnItemPlay, btnDel, btnClear })
+                {
+                    b.BackFill = Program.C_BG2;   // 列表区底色，圆角外不留透明缝
+                    StyleBtn(b, 8.5f);
+                }
+                Refresh2();
+            }
+            else
+            {
+                box.Visible = false;
+                listBg.Visible = false;
+                lblCount.Visible = false;
+                btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = false;
             }
         }
 
@@ -607,7 +773,7 @@ namespace TtsBar
             {
                 int spaceBelow = wa.Bottom - (Top + Height);
                 int spaceAbove = Top - wa.Top;
-                int maxFit = wa.Height - S(BAR_H);
+                int maxFit = wa.Height - S(BaseH);
 
                 curListH = Math.Min(wantH, maxFit);
 
@@ -678,7 +844,7 @@ namespace TtsBar
 
         bool OnHandle(int x, int y)
         {
-            int barH = S(BAR_H);
+            int barH = S(BaseH);
             int off = (expanded && listOnTop) ? curListH : 0;
             return x > Width - S(20) && y > off + barH - S(20) && y < off + barH;
         }
@@ -774,8 +940,15 @@ namespace TtsBar
             {
                 var cp = base.CreateParams;
                 cp.Style |= 0x00020000;   // WS_MINIMIZEBOX
+                cp.ExStyle |= 0x00080000; // WS_EX_LAYERED，整窗 alpha 靠它才有效
                 return cp;
             }
+        }
+
+        // 窗体自己是分层的（整窗 alpha），这里把客户区擦干净即可，否则控件移位会留残影
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -784,7 +957,7 @@ namespace TtsBar
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            int barH = S(BAR_H);
+            int barH = S(BaseH);
             int off = (expanded && listOnTop) ? curListH : 0;
 
             if (expanded && curListH > 0)
@@ -797,15 +970,21 @@ namespace TtsBar
                     int y = listOnTop ? curListH : barH;
                     g.DrawLine(p, 0, y, Width, y);
                 }
-                // 列表标题
+                // 列表标题（竖版空间窄，换成短句）
                 using (var f = Program.UiFont(Sf(8.5f), false))
                 {
-                    TextRenderer.DrawText(g, "播放列表 · 双击条目播放 · 内容保存在本地", f,
+                    string cap = vertical ? "播放列表 · 双击播放" : "播放列表 · 双击条目播放 · 内容保存在本地";
+                    TextRenderer.DrawText(g, cap, f,
                         new Rectangle(S(14), off2 + S(2), Width - S(120), S(18)),
                         Program.C_DIM,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 }
             }
+
+            // 背景很透时画一圈细边，否则窗口边界找不着
+            using (var p = new Pen(ColorTranslator.FromHtml("#43464D"), Math.Max(1f, Sf(1f))))
+            using (var rp = Draw.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), S(12)))
+                g.DrawPath(p, rp);
 
             // 右下角缩放手柄
             int hx = Width - S(16);
@@ -844,17 +1023,25 @@ namespace TtsBar
             miMin.ForeColor = Program.C_TEXT;
             miMin.Click += delegate { Restore(); WindowState = FormWindowState.Minimized; };
 
+            var miVert = new ToolStripMenuItem("横版 / 竖版 切换");
+            miVert.ForeColor = Program.C_TEXT;
+            miVert.Click += delegate { ToggleVertical(); };
+
             var miExit = new ToolStripMenuItem("退出");
             miExit.ForeColor = Program.C_TEXT;
             miExit.Click += delegate
             {
                 closingToTray = true;
+                if (expanded) ToggleList();
+                SavePos();
+                SaveConfig();
                 if (tray != null) { tray.Visible = false; tray.Dispose(); }
                 Application.Exit();
             };
 
             menu.Items.Add(miShow);
             menu.Items.Add(miMin);
+            menu.Items.Add(miVert);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(miExit);
             tray.ContextMenuStrip = menu;
@@ -862,6 +1049,8 @@ namespace TtsBar
 
         void HideToTray()
         {
+            if (expanded) ToggleList();   // 先收起，位置才是“正常尺寸”的那个
+            SavePos();
             Hide();
             if (tray != null && !tray.Visible) tray.Visible = true;
         }
@@ -869,6 +1058,9 @@ namespace TtsBar
         void Restore()
         {
             if (!Visible) Show();
+            EnsureShadow();
+            SyncShadow();
+            UpdateAlpha(true);
             ShowInTaskbar = true;
             WindowState = FormWindowState.Normal;
             Activate();
@@ -889,29 +1081,94 @@ namespace TtsBar
             TopMost = pinned;
             btnPin.FillColor = pinned ? Program.C_ACCENT : Program.C_PANEL;
             btnPin.Invalidate();
+            SyncShadow();
         }
 
-        // 100% → 92% → 84% → 76% → 100% 循环，让控制条能透一点、不挡后面的内容
-        void CycleAlpha()
+        // ---------------- 背景（DWM 亚克力）/ 按钮透明度 ----------------
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct AccentPolicy
         {
-            if (opacityPct > 92) opacityPct = 92;
-            else if (opacityPct > 84) opacityPct = 84;
-            else if (opacityPct > 76) opacityPct = 76;
-            else opacityPct = 100;
-            ApplyAlpha();
+            public int AccentState;
+            public int AccentFlags;
+            public int GradientColor;
+            public int AnimationId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct WinCompositionAttr
+        {
+            public int Attribute;
+            public IntPtr Data;
+            public int SizeOfData;
+        }
+
+        [DllImport("user32.dll")]
+        static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WinCompositionAttr data);
+
+        const int WCA_ACCENT_POLICY = 19;
+
+        [DllImport("user32.dll")]
+        static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT32 { public int X, Y; }
+
+        [DllImport("user32.dll")]
+        static extern IntPtr WindowFromPoint(POINT32 p);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+        // 背景浓度：整窗 alpha。悬停时回到不透明方便操作，移开就按设定的浓度淡下去。
+        // 普通窗口画的半透明像素透不到桌面，只有分层窗口（LWA_ALPHA）能真正做到。
+        void ApplyBackdrop()
+        {
+            UpdateAlpha(true);
+        }
+
+        void EnsureShadow() { }
+
+        void SyncShadow() { }
+
+        int AlphaFromPct(int pct)
+        {
+            if (pct <= 0) return 22;                 // 约 9%，几乎看不见，但鼠标扫过还能扫到
+            int a = (int)Math.Round(pct * 255.0 / 100.0);
+            return a > 255 ? 255 : a;
+        }
+
+        int lastAlpha = -1;
+
+        void UpdateAlpha(bool force)
+        {
+            if (!IsHandleCreated) return;
+            // 用 WindowFromPoint 判光标在不在自己身上：子控件、遮挡、屏幕边缘都能照顾到
+            var pt = new POINT32();
+            pt.X = Cursor.Position.X;
+            pt.Y = Cursor.Position.Y;
+            bool inside = Visible && WindowFromPoint(pt) != IntPtr.Zero
+                          && GetAncestor(WindowFromPoint(pt), 2 /*GA_ROOT*/) == Handle;
+            bool tuning = bgSlider != null && bgSlider.Dragging;   // 拖浓度时按目标值显示，不然看不到效果
+            int a = (inside && !tuning) ? 255 : AlphaFromPct(bgAlpha);
+            if (!force && a == lastAlpha) return;
+            lastAlpha = a;
+            SetLayeredWindowAttributes(Handle, 0, (byte)a, 0x2);   // LWA_ALPHA
+        }
+
+        // 横版 ↔ 竖版。以窗体边框左上角为原点就地翻转，窗口不跳位
+        void ToggleVertical()
+        {
+            if (expanded) ToggleList();     // 先按正常逻辑收起列表，位置已经修正过
+
+            vertical = !vertical;
+            ApplyLayout();                  // 左上角不动，只改宽高
+
+            ApplyBackdrop();
+            ClampToScreen();                // 只有新尺寸超出屏幕时才贴边收一下
+            SavePos();
             SaveConfig();
-        }
-
-        void ApplyAlpha()
-        {
-            if (opacityPct < 50) opacityPct = 50;
-            if (opacityPct > 100) opacityPct = 100;
-            Opacity = opacityPct / 100.0;
-            if (btnAlpha != null)
-            {
-                btnAlpha.Text = opacityPct + "%";
-                btnAlpha.Invalidate();
-            }
+            Invalidate();
         }
 
         // ---------------- 媒体键（耳机上的播放 / 暂停） ----------------
@@ -981,7 +1238,8 @@ namespace TtsBar
             string rate = "+0%";
             double sc = 1.0;
             bool pin = false;
-            int opa = 100;
+            int bgA = 55;
+            bool vert = false;
             try
             {
                 if (File.Exists(cfgPath))
@@ -1009,14 +1267,28 @@ namespace TtsBar
                         {
                             try { pin = Convert.ToBoolean(d["pinned"]); } catch { }
                         }
-                        if (d.ContainsKey("opacity") && d["opacity"] != null)
+                        if (d.ContainsKey("bgAlpha") && d["bgAlpha"] != null)
                         {
                             try
                             {
-                                int o = Convert.ToInt32(d["opacity"], CultureInfo.InvariantCulture);
-                                if (o >= 50 && o <= 100) opa = o;
+                                int o = Convert.ToInt32(d["bgAlpha"], CultureInfo.InvariantCulture);
+                                if (o >= 0 && o <= 100) bgA = o;
                             }
                             catch { }
+                        }
+                        else if (d.ContainsKey("opacity") && d["opacity"] != null)
+                        {
+                            // 老配置只有一个整体透明度，迁移成背景浓度
+                            try
+                            {
+                                int o = Convert.ToInt32(d["opacity"], CultureInfo.InvariantCulture);
+                                if (o >= 0 && o <= 100) bgA = Math.Min(90, o);
+                            }
+                            catch { }
+                        }
+                        if (d.ContainsKey("vertical") && d["vertical"] != null)
+                        {
+                            try { vert = Convert.ToBoolean(d["vertical"]); } catch { }
                         }
                     }
                 }
@@ -1040,12 +1312,12 @@ namespace TtsBar
             // 滑块在 LoadConfig 之前就建好了（默认 100），这里补一次，把保存的音量还原到界面上
             if (volSlider != null) volSlider.SetValueSilent(savedVolume);
 
-            // 置顶与透明度：先把外观还原好，TopMost 等窗口显示后再应用
+            // 置顶与方向：先把外观还原好，TopMost 等窗口显示后再应用
             pinned = pin;
-            opacityPct = opa;
-            Opacity = opacityPct / 100.0;
+            vertical = vert;
+            bgAlpha = Math.Max(0, Math.Min(100, bgA));
             if (btnPin != null) btnPin.FillColor = pinned ? Program.C_ACCENT : Program.C_PANEL;
-            if (btnAlpha != null) btnAlpha.Text = opacityPct + "%";
+            if (bgSlider != null) bgSlider.SetValueSilent(bgAlpha);
         }
 
         void SaveConfig()
@@ -1059,7 +1331,8 @@ namespace TtsBar
             d["scale"] = scale;
             d["volume"] = volSlider != null ? volSlider.Value : savedVolume;
             d["pinned"] = pinned;
-            d["opacity"] = opacityPct;
+            d["vertical"] = vertical;
+            d["bgAlpha"] = bgAlpha;
             try
             {
                 var ser = new JavaScriptSerializer();
@@ -1090,6 +1363,7 @@ namespace TtsBar
             }
             catch { }
             var wa = Screen.PrimaryScreen.WorkingArea;
+            if (vertical) return new Point(wa.Right - S(VW) - 6, wa.Top + 80);
             return new Point((wa.Width - S(W)) / 2, wa.Bottom - S(BAR_H) - 24);
         }
 
@@ -1134,6 +1408,8 @@ namespace TtsBar
             Program.Http("/toggle", "POST", "{}");
             Thread.Sleep(80);
             Poll();
+            // 一开始播放就把列表收起来，免得占着地方挡内容
+            if (expanded && lastState == "playing") ToggleList();
         }
 
         void PickFile()
@@ -1151,6 +1427,7 @@ namespace TtsBar
             if (string.IsNullOrEmpty(text)) return;
             if (DateTime.Now - lastPlayClick < TimeSpan.FromMilliseconds(500)) return;
             lastPlayClick = DateTime.Now;
+            if (expanded) ToggleList();
             try
             {
                 string tmp = Path.Combine(Path.GetTempPath(), "tts_bar_input.txt");
@@ -1167,6 +1444,7 @@ namespace TtsBar
         {
             if (DateTime.Now - lastPlayClick < TimeSpan.FromMilliseconds(500)) return;
             lastPlayClick = DateTime.Now;
+            if (expanded) ToggleList();
 
             AddFileItem(path);
             string key = "";
