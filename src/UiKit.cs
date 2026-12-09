@@ -25,10 +25,8 @@ namespace TtsBar
         public float BaseFontSize = 9f;
         // 0 = 画文字；1 = 最小化的横线；2 = 关闭的叉；3 = 竖排图标
         public int Glyph = 0;
-        // 按钮自身的不透明度：与控件条底色混合，所以背景再透也能保持清晰
+        // 按钮自身的不透明度：与控件条底色混合
         public double Alpha = 1.0;
-        // 圆角外的四角由自己铺实色，否则会透出背后的桌面
-        public Color BackFill = Program.C_BG;
         bool hover;
 
         public FlatBtn()
@@ -58,8 +56,6 @@ namespace TtsBar
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var bg = new SolidBrush(BackFill))
-                g.FillRectangle(bg, ClientRectangle);
             var r = new Rectangle(0, 0, Width - 1, Height - 1);
             var fill = hover ? Lighten(FillColor, 14) : FillColor;
             using (var path = Draw.Rounded(r, Radius))
@@ -299,10 +295,6 @@ namespace TtsBar
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            // 父窗口背景被亚克力接管，透明控件得不到底色，这里自己铺一层
-            using (var bg = new SolidBrush(Program.C_BG))
-                g.FillRectangle(bg, ClientRectangle);
 
             int pad = Math.Max(5, Height / 4);
             int cy = Height / 2;
