@@ -83,11 +83,23 @@ class Cmd:
 
 
 class Player:
+    @staticmethod
+    def load_saved_volume():
+        """启动时沿用上次关闭前的音量（存在 config.json 的 volume 字段）"""
+        try:
+            cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+            with open(cfg, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            v = int(round(float(d.get("volume", 50))))
+            return max(0, min(100, v))
+        except Exception:
+            return 50
+
     def __init__(self):
         self.wmp = win32com.client.Dispatch("WMPlayer.OCX")
         self.wmp.settings.autoStart = False
-        self.volume = 50
-        self.wmp.settings.volume = 50
+        self.volume = self.load_saved_volume()
+        self.wmp.settings.volume = self.volume
         self.rate = 1.0
         self.file = None
         self.title = ""
