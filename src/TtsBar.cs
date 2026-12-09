@@ -185,6 +185,7 @@ namespace TtsBar
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
         FlatBtn btnPlay, btnStop, btnReplay, btnList, btnFile;
+        FlatBtn btnPin, btnAlpha;
         FlatBtn btnMin, btnClose;
         FlatBtn btnClip, btnItemPlay, btnDel, btnClear;
         Label lblTitle, lblTime, lblTip, lblCount;
@@ -215,6 +216,12 @@ namespace TtsBar
 
         double lastPos, lastDur;
         bool serviceStarted;
+        int savedVolume = 100;
+        bool volPushed;
+        string lastState = "";
+        DateTime lastMediaKey = DateTime.MinValue;
+        bool pinned;
+        int opacityPct = 100;
         DateTime lastPlayClick = DateTime.MinValue;
 
         static readonly string[] VoiceIds = {
@@ -239,6 +246,7 @@ namespace TtsBar
             synthStatePath = Path.Combine(Program.BinDir, "synth_state.json");
 
             AutoScaleMode = AutoScaleMode.None;
+            KeyPreview = true;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             DoubleBuffered = true;
@@ -261,6 +269,7 @@ namespace TtsBar
             {
                 WindowState = FormWindowState.Normal;
                 Activate();
+                ApplyPin();
                 ThreadPool.QueueUserWorkItem(delegate { EnsureService(); });
             };
 
@@ -271,6 +280,12 @@ namespace TtsBar
             backTimer.Tick += delegate
             {
                 if (!Visible) return;
+                // 手动置顶模式下不参与"失焦沉底"，保持压在最上
+                if (pinned)
+                {
+                    if (!TopMost) TopMost = true;
+                    return;
+                }
                 IntPtr fg = GetForegroundWindow();
                 uint fpid = 0;
                 if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fpid);
@@ -308,6 +323,8 @@ namespace TtsBar
             btnReplay = MkBtn("重听", Program.C_PANEL, 9f);
             btnList = MkBtn("列表", Program.C_PANEL, 9f);
             btnFile = MkBtn("文件", Program.C_PANEL, 9f);
+            btnPin = MkBtn("置顶", Program.C_PANEL, 9f);
+            btnAlpha = MkBtn("100%", Program.C_PANEL, 9f);
 
             btnPlay.Click += delegate { DoToggle(); };
             btnStop.Click += delegate { Program.Http("/stop", "POST", "{}"); };
@@ -318,6 +335,8 @@ namespace TtsBar
             };
             btnList.Click += delegate { ToggleList(); };
             btnFile.Click += delegate { PickFile(); };
+            btnPin.Click += delegate { TogglePin(); };
+            btnAlpha.Click += delegate { CycleAlpha(); };
 
             btnMin = MkBtn("—", Program.C_PANEL, 10f);
             btnClose = MkBtn("×", Program.C_PANEL, 10f);
@@ -360,10 +379,11 @@ namespace TtsBar
             volSlider = new Slider();
             volSlider.Minimum = 0;
             volSlider.Maximum = 100;
-            volSlider.Value = 100;
+            volSlider.Value = savedVolume;
             volSlider.ValueChanged += delegate
             {
                 Program.Http("/volume", "POST", "{\"value\":" + volSlider.Value + "}");
+                SaveConfig();
             };
             Controls.Add(volSlider);
 
@@ -447,6 +467,8 @@ namespace TtsBar
             tick.Interval = 400;
             tick.Tick += delegate { Poll(); };
             tick.Start();
+
+            InstallMediaKeyHook();
         }
 
         FlatBtn MkBtn(string text, Color fill, float fs)
@@ -487,15 +509,21 @@ namespace TtsBar
                 ClientSize = new Size(w, barH + listH);
 
                 float f9 = Sf(9f);
-                btnPlay.Bounds = R(12, 10, 74, 32, off);
-                btnStop.Bounds = R(92, 10, 58, 32, off);
-                btnReplay.Bounds = R(156, 10, 58, 32, off);
-                btnList.Bounds = R(220, 10, 58, 32, off);
-                btnFile.Bounds = R(284, 10, 58, 32, off);
+                // 顶部按钮统一 54×30、间隔 6，等宽等距
+                int ty = 11;
+                int bw = 50, bh = 30, gap = 5;
+                int bx = 12;
+                btnPlay.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+                btnStop.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+                btnReplay.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+                btnList.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+                btnFile.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+                btnPin.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
+                btnAlpha.Bounds = R(bx, ty, bw, bh, off); bx += bw + gap;
 
-                lblTitle.Bounds = R(350, 10, 214, 32, off);
-                btnMin.Bounds = R(578, 8, 28, 26, off);
-                btnClose.Bounds = R(610, 8, 26, 26, off);
+                lblTitle.Bounds = R(bx, ty, W - 12 - bx - 68, bh, off);
+                btnMin.Bounds = R(W - 68, ty, 30, bh, off);
+                btnClose.Bounds = R(W - 34, ty, 30, bh, off);
 
                 prog.Bounds = R(12, 49, W - 24, 12, off);
                 lblTime.Bounds = R(12, 60, 150, 20, off);
@@ -510,11 +538,14 @@ namespace TtsBar
 
                 // 字体
                 var fBtn = Program.UiFont(f9, false);
-                FlatBtn[] all = { btnPlay, btnStop, btnReplay, btnList, btnFile,
+                FlatBtn[] all = { btnPlay, btnStop, btnReplay, btnList, btnFile, btnPin, btnAlpha,
                                   btnClip, btnItemPlay, btnDel, btnClear };
                 foreach (var b in all)
                 {
-                    b.Font = Program.UiFont(Sf(b.BaseFontSize), false);
+                    // 顶部 7 个按钮窄一点，字号跟着收，保证 50px 宽也放得下两个字
+                    bool isTop = b == btnPlay || b == btnStop || b == btnReplay || b == btnList
+                              || b == btnFile || b == btnPin || b == btnAlpha;
+                    b.Font = Program.UiFont(Sf(isTop ? 8.5f : b.BaseFontSize), false);
                     b.Radius = Math.Max(3, S(6));
                 }
                 btnMin.Font = Program.UiFont(Sf(10f), true);
@@ -538,12 +569,12 @@ namespace TtsBar
                     box.ItemHeight = Math.Max(S(34), S(52));
                     box.Font = Program.UiFont(Sf(9f), false);
 
-                    int by = off2 + listH - S(42);
-                    btnClip.Bounds = new Rectangle(S(12), by, S(110), S(32));
-                    btnItemPlay.Bounds = new Rectangle(S(130), by, S(78), S(32));
-                    btnDel.Bounds = new Rectangle(S(216), by, S(70), S(32));
-                    btnClear.Bounds = new Rectangle(S(294), by, S(70), S(32));
-                    lblCount.Bounds = new Rectangle(S(392), by + S(5), S(W - 20 - 392), S(22));
+                    int by = off2 + listH - S(40);
+                    btnClip.Bounds = new Rectangle(S(12), by, S(110), S(30));
+                    btnItemPlay.Bounds = new Rectangle(S(128), by, S(70), S(30));
+                    btnDel.Bounds = new Rectangle(S(204), by, S(70), S(30));
+                    btnClear.Bounds = new Rectangle(S(280), by, S(70), S(30));
+                    lblCount.Bounds = new Rectangle(S(358), by + S(4), S(W - 20 - 358), S(22));
 
                     btnClip.Visible = btnItemPlay.Visible = btnDel.Visible = btnClear.Visible = true;
                     lblCount.Visible = true;
@@ -724,6 +755,19 @@ namespace TtsBar
             catch { }
         }
 
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            // 空格：控制条有焦点时暂停 / 继续。不做全局热键，免得在别处打字被吃掉空格
+            if (e.KeyCode == Keys.Space && !e.Control && !e.Alt && !e.Shift)
+            {
+                DoToggle();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
         protected override CreateParams CreateParams
         {
             get
@@ -831,6 +875,104 @@ namespace TtsBar
             BringToFront();
         }
 
+        // ---------------- 置顶 / 透明度 ----------------
+
+        void TogglePin()
+        {
+            pinned = !pinned;
+            ApplyPin();
+            SaveConfig();
+        }
+
+        void ApplyPin()
+        {
+            TopMost = pinned;
+            btnPin.FillColor = pinned ? Program.C_ACCENT : Program.C_PANEL;
+            btnPin.Invalidate();
+        }
+
+        // 100% → 92% → 84% → 76% → 100% 循环，让控制条能透一点、不挡后面的内容
+        void CycleAlpha()
+        {
+            if (opacityPct > 92) opacityPct = 92;
+            else if (opacityPct > 84) opacityPct = 84;
+            else if (opacityPct > 76) opacityPct = 76;
+            else opacityPct = 100;
+            ApplyAlpha();
+            SaveConfig();
+        }
+
+        void ApplyAlpha()
+        {
+            if (opacityPct < 50) opacityPct = 50;
+            if (opacityPct > 100) opacityPct = 100;
+            Opacity = opacityPct / 100.0;
+            if (btnAlpha != null)
+            {
+                btnAlpha.Text = opacityPct + "%";
+                btnAlpha.Invalidate();
+            }
+        }
+
+        // ---------------- 媒体键（耳机上的播放 / 暂停） ----------------
+
+        const int WH_KEYBOARD_LL = 13;
+        const int WM_KEYDOWN_MSG = 0x0100;
+        const int WM_SYSKEYDOWN_MSG = 0x0104;
+        const int WM_KEYUP_MSG = 0x0101;
+        const int WM_SYSKEYUP_MSG = 0x0105;
+        const int VK_MEDIA_PLAY_PAUSE = 0xB3;
+
+        delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
+        LowLevelProc mediaProc;
+        IntPtr mediaHook = IntPtr.Zero;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")]
+        static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+        static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        void InstallMediaKeyHook()
+        {
+            if (mediaHook != IntPtr.Zero) return;
+            mediaProc = new LowLevelProc(MediaKeyProc);
+            mediaHook = SetWindowsHookEx(WH_KEYBOARD_LL, mediaProc, GetModuleHandle(null), 0);
+        }
+
+        // 只在朗读进行中（播放 / 暂停）截获耳机播放暂停键；
+        // 空闲或播放结束就放行，免得把网页、音乐软件的媒体键抢过来。
+        IntPtr MediaKeyProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int vk = Marshal.ReadInt32(lParam);
+                if (vk == VK_MEDIA_PLAY_PAUSE)
+                {
+                    bool active = lastState == "playing" || lastState == "paused";
+                    if (active)
+                    {
+                        bool down = wParam == (IntPtr)WM_KEYDOWN_MSG || wParam == (IntPtr)WM_SYSKEYDOWN_MSG;
+                        bool up = wParam == (IntPtr)WM_KEYUP_MSG || wParam == (IntPtr)WM_SYSKEYUP_MSG;
+                        if (down && (DateTime.Now - lastMediaKey).TotalMilliseconds > 400)
+                        {
+                            lastMediaKey = DateTime.Now;
+                            ThreadPool.QueueUserWorkItem(delegate
+                            {
+                                try { Program.Http("/toggle", "POST", "{}"); }
+                                catch { }
+                            });
+                        }
+                        if (down || up) return (IntPtr)1;   // 吞掉，不再传给别的程序
+                    }
+                }
+            }
+            return CallNextHookEx(mediaHook, nCode, wParam, lParam);
+        }
+
         // ---------------- 配置 ----------------
 
         void LoadConfig()
@@ -838,6 +980,8 @@ namespace TtsBar
             string voice = "zh-CN-YunxiNeural";
             string rate = "+0%";
             double sc = 1.0;
+            bool pin = false;
+            int opa = 100;
             try
             {
                 if (File.Exists(cfgPath))
@@ -848,9 +992,31 @@ namespace TtsBar
                     {
                         if (d.ContainsKey("voice") && d["voice"] != null) voice = Convert.ToString(d["voice"]);
                         if (d.ContainsKey("rate") && d["rate"] != null) rate = Convert.ToString(d["rate"]);
+                        if (d.ContainsKey("volume") && d["volume"] != null)
+                        {
+                            try
+                            {
+                                int vv = Convert.ToInt32(d["volume"], CultureInfo.InvariantCulture);
+                                if (vv >= 0 && vv <= 100) savedVolume = vv;
+                            }
+                            catch { }
+                        }
                         if (d.ContainsKey("scale") && d["scale"] != null)
                         {
                             try { sc = Convert.ToDouble(d["scale"], CultureInfo.InvariantCulture); } catch { }
+                        }
+                        if (d.ContainsKey("pinned") && d["pinned"] != null)
+                        {
+                            try { pin = Convert.ToBoolean(d["pinned"]); } catch { }
+                        }
+                        if (d.ContainsKey("opacity") && d["opacity"] != null)
+                        {
+                            try
+                            {
+                                int o = Convert.ToInt32(d["opacity"], CultureInfo.InvariantCulture);
+                                if (o >= 50 && o <= 100) opa = o;
+                            }
+                            catch { }
                         }
                     }
                 }
@@ -870,6 +1036,16 @@ namespace TtsBar
             selVoice.SelectedIndex = vi;
             selRate.SelectedIndex = ri;
             loadingConfig = false;
+
+            // 滑块在 LoadConfig 之前就建好了（默认 100），这里补一次，把保存的音量还原到界面上
+            if (volSlider != null) volSlider.SetValueSilent(savedVolume);
+
+            // 置顶与透明度：先把外观还原好，TopMost 等窗口显示后再应用
+            pinned = pin;
+            opacityPct = opa;
+            Opacity = opacityPct / 100.0;
+            if (btnPin != null) btnPin.FillColor = pinned ? Program.C_ACCENT : Program.C_PANEL;
+            if (btnAlpha != null) btnAlpha.Text = opacityPct + "%";
         }
 
         void SaveConfig()
@@ -881,6 +1057,9 @@ namespace TtsBar
             d["voice"] = VoiceIds[selVoice.SelectedIndex];
             d["rate"] = RateValues[selRate.SelectedIndex];
             d["scale"] = scale;
+            d["volume"] = volSlider != null ? volSlider.Value : savedVolume;
+            d["pinned"] = pinned;
+            d["opacity"] = opacityPct;
             try
             {
                 var ser = new JavaScriptSerializer();
