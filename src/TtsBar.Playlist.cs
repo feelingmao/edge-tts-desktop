@@ -309,6 +309,7 @@ namespace TtsBar
                 var st = Program.GetStatus();
                 if (st == null)
                 {
+                    lastState = "";
                     lblTip.Text = "服务未启动";
                     lblTip.ForeColor = Program.C_ERR;
                     if (!serviceStarted)
@@ -319,6 +320,19 @@ namespace TtsBar
                     return;
                 }
                 serviceStarted = true;
+
+                // 音量记忆：服务默认 50 起步，这里把上次保存的音量推给它，等下一轮再同步显示
+                if (!volPushed)
+                {
+                    volPushed = true;
+                    int vv = volSlider != null ? volSlider.Value : savedVolume;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try { Program.Http("/volume", "POST", "{\"value\":" + vv + "}"); }
+                        catch { }
+                    });
+                    return;
+                }
 
                 // 合成阶段优先显示，点完立刻有反馈
                 if (ss == "prep" || ss == "synth")
@@ -333,6 +347,7 @@ namespace TtsBar
                     // 边播边合成：这时合成还在跑，但音频已经出来了，
                     // 进度条要走播放进度，不然一直是「合成中」看不到在放哪
                     string pstate = Program.S(st, "state");
+                    lastState = pstate;
                     bool nowPlaying = pstate == "playing" || pstate == "paused";
                     if (nowPlaying && total > 0)
                     {
@@ -407,6 +422,7 @@ namespace TtsBar
 
                 // 正常播放状态
                 string state = Program.S(st, "state");
+                lastState = state;
                 string title2 = Program.S(st, "title");
                 double pos = Program.D(st, "pos");
                 double dur = Program.D(st, "dur");
