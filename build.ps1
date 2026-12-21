@@ -19,6 +19,7 @@ $cscArgs = @(
     '/r:System.Windows.Forms.dll'
     '/r:System.Drawing.dll'
     '/r:System.Web.Extensions.dll'
+    '/r:System.Management.dll'
     "$root\src\TtsBar.cs"
     "$root\src\TtsBar.Playlist.cs"
     "$root\src\UiKit.cs"
