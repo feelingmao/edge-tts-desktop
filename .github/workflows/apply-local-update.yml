@@ -16,7 +16,10 @@ jobs:
       - name: Apply patches and commit
         run: |
           set -euo pipefail
-          for p in $(ls .push_patch/*.patch | sort); do
+          cat .push_patch/b64_*.txt | base64 -d > /tmp/patches.tgz
+          mkdir -p /tmp/patches
+          tar -xzf /tmp/patches.tgz -C /tmp/patches
+          for p in $(ls /tmp/patches/*.patch | sort); do
             echo "applying $p"
             git apply --whitespace=nowarn "$p"
           done
