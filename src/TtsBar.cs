@@ -1810,26 +1810,30 @@ namespace TtsBar
             tray.Visible = true;
             tray.DoubleClick += delegate { Restore(); };
 
-            // 右键菜单：单层平铺、不放子菜单；暗色圆角，字体/间距和窗口一致
+            // 右键菜单：单层平铺、不放子菜单；暗色圆角，紧凑尺寸
             var menu = new ContextMenuStrip();
             menu.Renderer = new TrayMenuRenderer();
             menu.BackColor = Program.C_PANEL;
             menu.ForeColor = Program.C_TEXT;
-            menu.Font = Program.UiFont(9f, false);
+            menu.Font = Program.UiFont(8.25f, false);
             menu.ShowImageMargin = false;
             menu.ShowCheckMargin = false;
-            menu.Padding = new Padding(0, 5, 0, 5);
+            menu.Padding = new Padding(0, 2, 0, 2);
 
-            const int MW = 216;
+            const int MW = 150;
             var miShow = TrayItem("显示控制条", MW, delegate { Restore(); });
-            var miMin = TrayItem("最小化到任务栏", MW, delegate { Restore(); WindowState = FormWindowState.Minimized; });
-            var miVert = TrayItem("横版 / 竖版 切换", MW, delegate { ToggleVertical(); });
+            var miReadToggle = TrayItem("播放 / 暂停（朗读）", MW, delegate
+            {
+                try { BeginInvoke((MethodInvoker)delegate { DoToggle(); }); } catch { }
+            });
 
             var miCastVid = TrayItem("只投画面", MW, delegate { StartCast(Cast.ModeVideo); });
             var miCastAud = TrayItem("只投声音", MW, delegate { StartCast(Cast.ModeAudio); });
             var miCastBoth = TrayItem("音画同投", MW, delegate { StartCast(Cast.ModeBoth); });
             var miCastStop = TrayItem("停止投屏", MW, delegate { StopCast(true); });
 
+            var miTap1 = TrayItem("单击（手机）", MW, delegate { SendTap(false); });
+            var miTap2 = TrayItem("双击（手机）", MW, delegate { SendTap(true); });
             var miPP = TrayItem("播放 / 暂停（手机）", MW, delegate { SendMediaKey(85, "播放/暂停"); });
             var miPrev = TrayItem("上一首（手机）", MW, delegate { SendMediaKey(88, "上一首"); });
             var miNext = TrayItem("下一首（手机）", MW, delegate { SendMediaKey(87, "下一首"); });
@@ -1847,28 +1851,29 @@ namespace TtsBar
                 Application.Exit();
             };
 
-            // 每次打开时按当前状态刷新：竖版文案、正在投的那路亮蓝色、「停止投屏」能不能点
+            // 每次打开时按当前状态刷新：正在投的那路亮蓝色、「停止投屏」能不能点
             menu.Opening += delegate
             {
-                miVert.Text = vertical ? "切换到横版" : "切换到竖版";
                 bool run = Cast.Running;
                 miCastVid.ForeColor = (run && Cast.RunningMode == Cast.ModeVideo) ? Program.C_ACCENT : Program.C_TEXT;
                 miCastAud.ForeColor = (run && Cast.RunningMode == Cast.ModeAudio) ? Program.C_ACCENT : Program.C_TEXT;
                 miCastBoth.ForeColor = (run && Cast.RunningMode == Cast.ModeBoth) ? Program.C_ACCENT : Program.C_TEXT;
                 miCastStop.Enabled = run;
                 miCastStop.ForeColor = run ? Program.C_ERR : Program.C_DIM;
+                miReadToggle.ForeColor = lastState == "playing" ? Program.C_ACCENT : Program.C_TEXT;
             };
 
             menu.Items.Add(miShow);
-            menu.Items.Add(miMin);
             menu.Items.Add(TraySep(MW));
-            menu.Items.Add(miVert);
+            menu.Items.Add(miReadToggle);
             menu.Items.Add(TraySep(MW));
             menu.Items.Add(miCastVid);
             menu.Items.Add(miCastAud);
             menu.Items.Add(miCastBoth);
             menu.Items.Add(miCastStop);
             menu.Items.Add(TraySep(MW));
+            menu.Items.Add(miTap1);
+            menu.Items.Add(miTap2);
             menu.Items.Add(miPP);
             menu.Items.Add(miPrev);
             menu.Items.Add(miNext);
@@ -1882,7 +1887,7 @@ namespace TtsBar
                 {
                     if (menu.Width <= 0 || menu.Height <= 0) return;
                     var old = menu.Region;
-                    menu.Region = new Region(Draw.Rounded(new Rectangle(0, 0, menu.Width, menu.Height), 10));
+                    menu.Region = new Region(Draw.Rounded(new Rectangle(0, 0, menu.Width, menu.Height), 8));
                     if (old != null) old.Dispose();
                 }
                 catch { }
@@ -1895,10 +1900,10 @@ namespace TtsBar
         {
             var it = new ToolStripMenuItem(text);
             it.AutoSize = false;
-            it.Size = new Size(width, 32);
-            it.Padding = new Padding(12, 0, 12, 0);
+            it.Size = new Size(width, 24);
+            it.Padding = new Padding(10, 0, 10, 0);
             it.Margin = Padding.Empty;
-            it.Font = Program.UiFont(9f, false);
+            it.Font = Program.UiFont(8.25f, false);
             it.ForeColor = Program.C_TEXT;
             it.TextAlign = ContentAlignment.MiddleLeft;
             if (onClick != null) it.Click += onClick;
@@ -1909,7 +1914,7 @@ namespace TtsBar
         {
             var sp = new ToolStripSeparator();
             sp.AutoSize = false;
-            sp.Size = new Size(width, 9);
+            sp.Size = new Size(width, 6);
             sp.Margin = Padding.Empty;
             return sp;
         }

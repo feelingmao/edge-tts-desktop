@@ -429,7 +429,7 @@ namespace TtsBar
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
             using (var pen = new Pen(Border))
-            using (var p = Draw.Rounded(r, 10))
+            using (var p = Draw.Rounded(r, 8))
                 g.DrawPath(pen, p);
         }
 
@@ -439,9 +439,9 @@ namespace TtsBar
             if (!it.Enabled || !(it.Selected || it.Pressed)) return;
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var r = new Rectangle(5, 1, it.Width - 11, it.Height - 3);
+            var r = new Rectangle(4, 1, it.Width - 9, it.Height - 2);
             using (var b = new SolidBrush(Hover))
-            using (var p = Draw.Rounded(r, 7))
+            using (var p = Draw.Rounded(r, 5))
                 g.FillPath(b, p);
         }
 
@@ -450,7 +450,8 @@ namespace TtsBar
             // 自己画：整条菜单项高度里垂直居中，左对齐（不再走默认的略偏上对齐）
             var it = e.Item;
             Color col = !it.Enabled ? DisabledText : (it.Selected ? Color.White : it.ForeColor);
-            var r = new Rectangle(12, 0, Math.Max(0, it.Width - 24), it.Height);
+            int padL = it.Padding.Left, padR = it.Padding.Right;
+            var r = new Rectangle(padL, 0, Math.Max(0, it.Width - padL - padR), it.Height);
             TextRenderer.DrawText(e.Graphics, e.Text, it.Font, r, col,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
                 | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
@@ -462,13 +463,13 @@ namespace TtsBar
             if (e.Vertical)
             {
                 using (var pen = new Pen(Sep))
-                    g.DrawLine(pen, e.Item.Width / 2, 6, e.Item.Width / 2, e.Item.Height - 6);
+                    g.DrawLine(pen, e.Item.Width / 2, 4, e.Item.Width / 2, e.Item.Height - 4);
             }
             else
             {
                 int y = e.Item.Height / 2;
                 using (var pen = new Pen(Sep))
-                    g.DrawLine(pen, 16, y, e.Item.Width - 16, y);
+                    g.DrawLine(pen, 12, y, e.Item.Width - 12, y);
             }
         }
     }

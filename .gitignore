@@ -1,6 +1,5 @@
 # 编译产物
 TtsBar.exe
-app.ico
 *.pdb
 
 # 运行时数据
