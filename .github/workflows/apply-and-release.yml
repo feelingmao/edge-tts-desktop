@@ -54,11 +54,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $py = (python -c "import sys; print(sys.executable)") | Select-Object -First 1
           $pyDir = Split-Path -Parent $py
+          $distDir = Join-Path $env:RUNNER_TEMP 'dist'
           "Using PythonDir: $pyDir"
           "Using ScrcpyDir: $env:SCRCPY_DIR"
-          pwsh -NoProfile -File .\package.ps1 -Version 1.0.4 -ScrcpyDir $env:SCRCPY_DIR -PythonDir $pyDir
+          "Using DistDir: $distDir"
+          pwsh -NoProfile -File .\package.ps1 -Version 1.0.4 -ScrcpyDir $env:SCRCPY_DIR -PythonDir $pyDir -DistDir $distDir
           if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed: $LASTEXITCODE" }
-          $zip = "dist\EdgeTTS-v1.0.4.zip"
+          $zip = Join-Path $distDir 'EdgeTTS-v1.0.4.zip'
           if (-not (Test-Path $zip)) { throw "没有生成安装包：$zip" }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
@@ -87,6 +89,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'dist\EdgeTTS-v1.0.4.zip'
           $notes = @'
           ## 更新内容
 
@@ -100,4 +103,4 @@ jobs:
 
           下载 `EdgeTTS-v1.0.4.zip` 解压即用，双击 `bin\TtsBar.exe`。
           '@
-          gh release create v1.0.4 "dist\EdgeTTS-v1.0.4.zip" --target main --title "Edge-TTS 朗读控制条 v1.0.4" --notes $notes
+          gh release create v1.0.4 $zip --target main --title "Edge-TTS 朗读控制条 v1.0.4" --notes $notes
