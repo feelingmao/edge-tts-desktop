@@ -371,6 +371,21 @@ namespace TtsBar
         // 当前用的设备序列号：无线是 IP:端口，有线是 adb 里的 USB 序列号。
         // scrcpy 和 adb 媒体键都带着它，避免连着两台手机时打错人。
         public static string Serial = "";
+        // 投屏页下拉框里选中的设备（没投屏时媒体键 / 点屏也发给它；空 = 没选，走 adb 默认）
+        public static string SelectedSerial = "";
+
+        // 媒体键 / 点屏发哪台：正在投屏就发正在投的那台，没投就发下拉框选中的那台
+        static string TargetSerial
+        {
+            get { return (Running && !string.IsNullOrEmpty(Serial)) ? Serial : SelectedSerial; }
+        }
+
+        // 媒体键 / 点屏命令前面的 -s 参数
+        static string SerialArg()
+        {
+            string t = TargetSerial;
+            return string.IsNullOrEmpty(t) ? "" : ("-s \"" + t + "\" ");
+        }
 
         /// <summary>跑一次 adb，成功返回 null，失败返回给用户看的文案；stdout 走 out 带回去</summary>
         public static string RunAdb(string args, out string stdout)
@@ -433,7 +448,16 @@ namespace TtsBar
             return null;
         }
 
-        /// <summary>有线：从 adb devices 里挑一台 USB 设备（序列号不带冒号）</summary>
+        /// <summary>无线序列号：IP:端口，或者 mDNS 自动连上的 adb-xxx._adb-tls-connect._tcp</summary>
+        public static bool IsWirelessSerial(string serial)
+        {
+            if (string.IsNullOrEmpty(serial)) return false;
+            return serial.IndexOf(':') >= 0
+                || serial.StartsWith("adb-", StringComparison.OrdinalIgnoreCase)
+                || serial.IndexOf("_adb-tls-", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>有线：从 adb devices 里挑一台 USB 设备（序列号既不是 IP:端口，也不是 mDNS 无线名）</summary>
         public static string PickUsbSerial()
         {
             string outp;
@@ -447,10 +471,87 @@ namespace TtsBar
                 string[] parts = line.Split(new char[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length == 0) continue;
                 string serial = parts[0];
-                if (serial.IndexOf(':') < 0) return serial;   // USB 优先
-                if (fallback == null) fallback = serial;      // 兜底：已经连着的无线设备
+                if (!IsWirelessSerial(serial)) return serial;   // USB 优先
+                if (fallback == null) fallback = serial;        // 兜底：已经连着的无线设备
             }
             return fallback;
+        }
+
+        /// <summary>一台在线设备（adb devices 里状态为 device 的 USB / 无线设备）</summary>
+        public class DevInfo
+        {
+            public string Serial = "";
+            public string Model = "";
+            public bool Wireless { get { return IsWirelessSerial(Serial); } }
+            public string Label
+            {
+                get
+                {
+                    string m = string.IsNullOrEmpty(Model) ? "" : Model + " · ";
+                    return (Wireless ? "无线 · " : "有线 · ") + m + Serial;
+                }
+            }
+        }
+
+        /// <summary>列出当前在线（状态 device）的设备：能同时看到 USB 和无线连着的那几台。
+        /// 同一台手机可能同时以「USB 序列号 / IP:端口 / mDNS 名」出现多次，按 get-serialno 去重，
+        /// 优先保留 USB，其次 IP:端口，最后才是 mDNS 名。</summary>
+        public static List<DevInfo> ListDevices()
+        {
+            var raw = new List<DevInfo>();
+            var rank = new List<int>();
+            string outp;
+            if (RunAdb("devices -l", out outp) != null) return raw;
+            foreach (string line0 in (outp ?? "").Split('\n'))
+            {
+                string line = line0.Trim();
+                if (line.Length == 0 || line.StartsWith("List of devices")) continue;
+                string[] parts = line.Split(new char[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2 || parts[1] != "device") continue;   // 只要在线的，未授权 / 离线 / 没用
+                var d = new DevInfo();
+                d.Serial = parts[0];
+                for (int i = 2; i < parts.Length; i++)
+                {
+                    if (parts[i].StartsWith("model:"))
+                    {
+                        d.Model = parts[i].Substring(6).Replace('_', ' ');
+                        break;
+                    }
+                }
+                raw.Add(d);
+                rank.Add(d.Serial.IndexOf(':') >= 0 ? 1 : (d.Serial.StartsWith("adb-", StringComparison.OrdinalIgnoreCase) ? 2 : 0));
+            }
+
+            // 去重：同一个 ro.serialno 只留一条（优先 USB → IP:端口 → mDNS 名）
+            // 注意 adb get-serialno 返回的是传输序列号，区分不了同一台手机的两种连接，得问系统属性
+            var kept = new List<DevInfo>();
+            var keys = new List<string>();
+            var keptRank = new List<int>();
+            for (int i = 0; i < raw.Count; i++)
+            {
+                string id = "";
+                try
+                {
+                    string o;
+                    if (RunAdb("-s \"" + raw[i].Serial + "\" shell getprop ro.serialno", out o) == null)
+                        id = (o ?? "").Trim();
+                }
+                catch { }
+                if (id.Length == 0 || id == "unknown") id = "?" + raw[i].Serial;
+                int k = keys.IndexOf(id);
+                if (k < 0)
+                {
+                    keys.Add(id);
+                    kept.Add(raw[i]);
+                    keptRank.Add(rank[i]);
+                }
+                else if (rank[i] < keptRank[k])
+                {
+                    kept[k] = raw[i];
+                    keptRank[k] = rank[i];
+                }
+            }
+            return kept;
         }
 
         // 三种模式的命令行。screenOff：只投画面 / 音画同投时把手机屏幕关掉（只投声音没有窗口，不加）
@@ -477,8 +578,8 @@ namespace TtsBar
             return a;
         }
 
-        /// <summary>启动投屏。ip 留空走有线（自动挑 USB 设备）。成功返回 null，失败返回给用户看的错误文案</summary>
-        public static string Start(string mode, string ip, string port, bool screenOff = false)
+        /// <summary>启动投屏。pick 非空 = 用下拉框选中的设备；否则 ip 非空走无线，都空走有线自动挑 USB。成功返回 null</summary>
+        public static string Start(string mode, string ip, string port, bool screenOff = false, string pick = null)
         {
             string exe = FindExe();
             if (exe == null)
@@ -486,10 +587,24 @@ namespace TtsBar
 
             string ipT = (ip ?? "").Trim();
             string portT = (port ?? "").Trim();
+            string pickT = (pick ?? "").Trim();
             string serial;
             string how;
 
-            if (ipT.Length > 0)
+            if (pickT.Length > 0)
+            {
+                // 下拉框选中的那台：无线先确认连上（断着就 adb connect 一下），有线直接用序列号
+                serial = pickT;
+                if (serial.IndexOf(':') >= 0)
+                {
+                    if (FindAdb() == null) return "没有找到 adb.exe（它一般和 scrcpy.exe 在同一个目录里）。";
+                    string connErr = AdbConnect(serial);
+                    if (connErr != null) return connErr;
+                    how = "无线 " + serial;
+                }
+                else how = "有线 " + serial;
+            }
+            else if (ipT.Length > 0)
             {
                 // 无线：先 adb connect，再让 scrcpy 认这台
                 if (portT.Length == 0) portT = "5555";
@@ -549,6 +664,7 @@ namespace TtsBar
                 startedAt = DateTime.Now;
                 RunningMode = mode;
                 Serial = serial;
+                SelectedSerial = serial;
                 WritePidFile(proc.Id, mode + "|" + serial);
                 return null;
             }
@@ -574,10 +690,11 @@ namespace TtsBar
             }
         }
 
-        // 手机媒体键：85 = 播放/暂停，87 = 上一首，88 = 下一首（走 adb，不依赖投屏窗口）
+        // 手机媒体键：85 = 播放/暂停，88 = 上一首，87 = 下一首（走 adb，不依赖投屏窗口）
+        // 注意 Android 的键值是反的：KEYCODE_MEDIA_NEXT 是 87，KEYCODE_MEDIA_PREVIOUS 是 88
         public static string MediaKey(int keyCode)
         {
-            string sel = string.IsNullOrEmpty(Serial) ? "" : ("-s \"" + Serial + "\" ");
+            string sel = SerialArg();
             string outp;
             string err = RunAdb(sel + "shell input keyevent " + keyCode, out outp);
             if (err != null)
@@ -585,7 +702,8 @@ namespace TtsBar
                 WriteLog("[TtsBar] 媒体键 " + keyCode + " 失败：" + err.Replace("\r", " ").Replace("\n", " "));
                 return err;
             }
-            WriteLog("[TtsBar] 媒体键 keyevent " + keyCode + " 已发出（" + (Serial.Length > 0 ? Serial : "默认设备") + "）");
+            string tgt = TargetSerial;
+            WriteLog("[TtsBar] 媒体键 keyevent " + keyCode + " 已发出（" + (tgt.Length > 0 ? tgt : "默认设备") + "）");
             return null;
         }
 
@@ -596,7 +714,7 @@ namespace TtsBar
         {
             w = 0; h = 0;
             string outp;
-            string sel = string.IsNullOrEmpty(Serial) ? "" : ("-s \"" + Serial + "\" ");
+            string sel = SerialArg();
             if (RunAdb(sel + "shell dumpsys window displays", out outp) == null && !string.IsNullOrEmpty(outp))
             {
                 Match m = Regex.Match(outp, @"cur=(\d+)x(\d+)");
@@ -622,7 +740,7 @@ namespace TtsBar
         public static string TapOnce()
         {
             string outp;
-            string sel = string.IsNullOrEmpty(Serial) ? "" : ("-s \"" + Serial + "\" ");
+            string sel = SerialArg();
             int w, h;
             if (!CurSize(out w, out h)) return "取不到屏幕尺寸";
             int cx = w / 2, cy = h / 2;
@@ -637,7 +755,7 @@ namespace TtsBar
         public static string TapCenter()
         {
             string outp;
-            string sel = string.IsNullOrEmpty(Serial) ? "" : ("-s \"" + Serial + "\" ");
+            string sel = SerialArg();
             int w, h;
             if (!CurSize(out w, out h)) return "取不到屏幕尺寸";
             int cx = w / 2, cy = h / 2;
@@ -654,7 +772,7 @@ namespace TtsBar
         public static string MediaStateTag()
         {
             string outp;
-            string sel = string.IsNullOrEmpty(Serial) ? "" : ("-s \"" + Serial + "\" ");
+            string sel = SerialArg();
             if (RunAdb(sel + "shell dumpsys audio", out outp) != null || string.IsNullOrEmpty(outp))
                 return "unknown";
             int playing = 0, paused = 0;
@@ -768,8 +886,16 @@ namespace TtsBar
         FlatBtn btnPlay, btnStop, btnReplay, btnList, btnFile;
         // 投屏页（独立一页，不是弹菜单）
         Panel castBg;
-        FlatBtn cVid, cAud, cBoth, cStop, cPrev, cPP, cNext, cSingle, cTap, cScreenOff, cLog;
+        FlatBtn cVid, cAud, cBoth, cStop, cPrev, cPP, cNext, cSingle, cTap, cScreenOff, cPair, cLog;
+        PairForm pairForm;
+        Selector selDev;                 // 在线设备下拉框：自动 / 有线 / 无线
+        FlatBtn cRefresh;                // 重新扫描在线设备
         TextBox tbIp, tbPort;
+        List<Cast.DevInfo> castDevices = new List<Cast.DevInfo>();
+        List<string> devSerials = new List<string>();
+        string devSelSerial = "";        // 当前选中的设备序列号（记忆用）
+        bool manualTarget;               // 手改了 IP / 端口：这次按手填地址投，不用下拉框设备
+        bool devRefreshing, devRefreshPending;
         bool castPage;
         bool screenOff;            // 只投画面 / 音画同投时关掉手机屏幕（scrcpy --turn-screen-off）
         string castNote = "";
@@ -848,6 +974,8 @@ namespace TtsBar
             DoubleBuffered = true;
             BackColor = Program.C_BG;
             Text = "朗读控制条";
+            // 任务栏按钮 / Alt+Tab 也用新图标（默认不设的话是 WinForms 自带的彩色方块）
+            Icon = LoadAppIcon(SystemInformation.IconSize);
             // 背景交给 DWM 的亚克力做（只透背景，按钮照常清晰），所以窗体自己不再擦底色
             SetStyle(ControlStyles.Opaque, false);
             // 默认不置顶：只有窗口处于激活状态时才临时浮起，一失焦就让位给别的窗口
@@ -1238,6 +1366,11 @@ namespace TtsBar
             btnMin.Bounds = R(W - 72, ty, 28, bh, off);
             btnClose.Bounds = R(W - 40, ty, 28, bh, off);
 
+            // 投屏页：设备下拉框 + 刷新放在顶栏，和「朗读｜投屏」标签同一排、同高
+            selDev.Bounds = R(102, ty, 336, bh, off);
+            selDev.Font = Program.UiFont(Sf(9f), false);
+            cRefresh.Bounds = R(442, ty, 58, bh, off);
+
             prog.Bounds = R(12, 45, W - 172, 14, off);
             lblTime.Bounds = R(W - 156, 44, 144, 18, off);
             lblTime.TextAlign = ContentAlignment.MiddleLeft;
@@ -1291,8 +1424,19 @@ namespace TtsBar
 
             int cw = (VW - 20) / 2;
             // 第二行是两个标签页：朗读 / 投屏；下面才是朗读页的按钮
-            btnRead.Bounds = R(8, 36, cw, 26, off);
-            btnCast.Bounds = R(8 + cw + 4, 36, cw, 26, off);
+            if (castPage)
+            {
+                // 投屏页：标签收窄一点，右边并排放设备下拉框（和标签同一排、同高）
+                btnRead.Bounds = R(8, 36, 40, 26, off);
+                btnCast.Bounds = R(52, 36, 40, 26, off);
+                selDev.Bounds = R(96, 36, VW - 96 - 8, 26, off);
+                selDev.Font = Program.UiFont(Sf(8.5f), false);
+            }
+            else
+            {
+                btnRead.Bounds = R(8, 36, cw, 26, off);
+                btnCast.Bounds = R(8 + cw + 4, 36, cw, 26, off);
+            }
             // 文件 / 停止 一行；重听 / 列表 一行；播放一行
             btnFile.Bounds = R(8, 68, cw, 28, off);
             btnStop.Bounds = R(8 + cw + 4, 68, cw, 28, off);
@@ -1639,49 +1783,58 @@ namespace TtsBar
 
         // ---------------- 托盘 ----------------
 
+        // 程序图标：优先用程序目录里的 app.ico（多尺寸，按指定尺寸取帧），
+        // 没有就从 exe 资源里取，再不行才退回系统默认图标
+        Icon LoadAppIcon(Size size)
+        {
+            try
+            {
+                string p = Path.Combine(Program.BinDir, "app.ico");
+                if (File.Exists(p)) return new Icon(p, size);
+            }
+            catch { }
+            try
+            {
+                Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (exeIcon != null) return new Icon(exeIcon, size);
+            }
+            catch { }
+            return SystemIcons.Application;
+        }
+
         void BuildTray()
         {
             tray = new NotifyIcon();
-            try { tray.Icon = SystemIcons.Application; } catch { }
+            tray.Icon = LoadAppIcon(SystemInformation.SmallIconSize);
             tray.Text = "朗读控制条";
             tray.Visible = true;
             tray.DoubleClick += delegate { Restore(); };
 
+            // 右键菜单：单层平铺、不放子菜单；暗色圆角，字体/间距和窗口一致
             var menu = new ContextMenuStrip();
-            menu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuTable());
+            menu.Renderer = new TrayMenuRenderer();
             menu.BackColor = Program.C_PANEL;
             menu.ForeColor = Program.C_TEXT;
+            menu.Font = Program.UiFont(9f, false);
             menu.ShowImageMargin = false;
+            menu.ShowCheckMargin = false;
+            menu.Padding = new Padding(0, 5, 0, 5);
 
-            var miShow = new ToolStripMenuItem("显示控制条");
-            miShow.ForeColor = Program.C_TEXT;
-            miShow.Click += delegate { Restore(); };
+            const int MW = 216;
+            var miShow = TrayItem("显示控制条", MW, delegate { Restore(); });
+            var miMin = TrayItem("最小化到任务栏", MW, delegate { Restore(); WindowState = FormWindowState.Minimized; });
+            var miVert = TrayItem("横版 / 竖版 切换", MW, delegate { ToggleVertical(); });
 
-            var miMin = new ToolStripMenuItem("最小化到任务栏");
-            miMin.ForeColor = Program.C_TEXT;
-            miMin.Click += delegate { Restore(); WindowState = FormWindowState.Minimized; };
+            var miCastVid = TrayItem("只投画面", MW, delegate { StartCast(Cast.ModeVideo); });
+            var miCastAud = TrayItem("只投声音", MW, delegate { StartCast(Cast.ModeAudio); });
+            var miCastBoth = TrayItem("音画同投", MW, delegate { StartCast(Cast.ModeBoth); });
+            var miCastStop = TrayItem("停止投屏", MW, delegate { StopCast(true); });
 
-            var miVert = new ToolStripMenuItem("横版 / 竖版 切换");
-            miVert.ForeColor = Program.C_TEXT;
-            miVert.Click += delegate { ToggleVertical(); };
+            var miPP = TrayItem("播放 / 暂停（手机）", MW, delegate { SendMediaKey(85, "播放/暂停"); });
+            var miPrev = TrayItem("上一首（手机）", MW, delegate { SendMediaKey(88, "上一首"); });
+            var miNext = TrayItem("下一首（手机）", MW, delegate { SendMediaKey(87, "下一首"); });
 
-            var miCast = new ToolStripMenuItem("手机投屏（scrcpy）");
-            miCast.ForeColor = Program.C_TEXT;
-            miCast.DropDownItems.Add(CastItem("只投画面（不投声音）", Cast.ModeVideo));
-            miCast.DropDownItems.Add(CastItem("只投声音（不显示窗口）", Cast.ModeAudio));
-            miCast.DropDownItems.Add(CastItem("音画一起投", Cast.ModeBoth));
-            miCast.DropDownItems.Add(new ToolStripSeparator());
-            miCast.DropDownItems.Add(MediaItem("播放 / 暂停（手机）", 85));
-            miCast.DropDownItems.Add(MediaItem("上一首（手机）", 87));
-            miCast.DropDownItems.Add(MediaItem("下一首（手机）", 88));
-            miCast.DropDownItems.Add(new ToolStripSeparator());
-            var miCastStopTray = new ToolStripMenuItem("停止投屏");
-            miCastStopTray.ForeColor = Program.C_TEXT;
-            miCastStopTray.Click += delegate { StopCast(true); };
-            miCast.DropDownItems.Add(miCastStopTray);
-
-            var miExit = new ToolStripMenuItem("退出");
-            miExit.ForeColor = Program.C_TEXT;
+            var miExit = TrayItem("退出", MW, null);
             miExit.Click += delegate
             {
                 closingToTray = true;
@@ -1694,13 +1847,71 @@ namespace TtsBar
                 Application.Exit();
             };
 
+            // 每次打开时按当前状态刷新：竖版文案、正在投的那路亮蓝色、「停止投屏」能不能点
+            menu.Opening += delegate
+            {
+                miVert.Text = vertical ? "切换到横版" : "切换到竖版";
+                bool run = Cast.Running;
+                miCastVid.ForeColor = (run && Cast.RunningMode == Cast.ModeVideo) ? Program.C_ACCENT : Program.C_TEXT;
+                miCastAud.ForeColor = (run && Cast.RunningMode == Cast.ModeAudio) ? Program.C_ACCENT : Program.C_TEXT;
+                miCastBoth.ForeColor = (run && Cast.RunningMode == Cast.ModeBoth) ? Program.C_ACCENT : Program.C_TEXT;
+                miCastStop.Enabled = run;
+                miCastStop.ForeColor = run ? Program.C_ERR : Program.C_DIM;
+            };
+
             menu.Items.Add(miShow);
             menu.Items.Add(miMin);
+            menu.Items.Add(TraySep(MW));
             menu.Items.Add(miVert);
-            menu.Items.Add(miCast);
-            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(TraySep(MW));
+            menu.Items.Add(miCastVid);
+            menu.Items.Add(miCastAud);
+            menu.Items.Add(miCastBoth);
+            menu.Items.Add(miCastStop);
+            menu.Items.Add(TraySep(MW));
+            menu.Items.Add(miPP);
+            menu.Items.Add(miPrev);
+            menu.Items.Add(miNext);
+            menu.Items.Add(TraySep(MW));
             menu.Items.Add(miExit);
+
+            // 圆角：菜单每次弹出时按实际尺寸裁一个圆角
+            menu.Opened += delegate
+            {
+                try
+                {
+                    if (menu.Width <= 0 || menu.Height <= 0) return;
+                    var old = menu.Region;
+                    menu.Region = new Region(Draw.Rounded(new Rectangle(0, 0, menu.Width, menu.Height), 10));
+                    if (old != null) old.Dispose();
+                }
+                catch { }
+            };
+
             tray.ContextMenuStrip = menu;
+        }
+
+        ToolStripMenuItem TrayItem(string text, int width, EventHandler onClick)
+        {
+            var it = new ToolStripMenuItem(text);
+            it.AutoSize = false;
+            it.Size = new Size(width, 32);
+            it.Padding = new Padding(12, 0, 12, 0);
+            it.Margin = Padding.Empty;
+            it.Font = Program.UiFont(9f, false);
+            it.ForeColor = Program.C_TEXT;
+            it.TextAlign = ContentAlignment.MiddleLeft;
+            if (onClick != null) it.Click += onClick;
+            return it;
+        }
+
+        ToolStripSeparator TraySep(int width)
+        {
+            var sp = new ToolStripSeparator();
+            sp.AutoSize = false;
+            sp.Size = new Size(width, 9);
+            sp.Margin = Padding.Empty;
+            return sp;
         }
 
         void HideToTray()
@@ -1916,14 +2127,66 @@ namespace TtsBar
             castBg.Paint += CastPagePaint;
             Controls.Add(castBg);
 
-            // 无线投屏要填的两栏：IP 和端口（留空 = 走 USB 有线）
+            // 在线设备下拉：记忆上次选的设备，没有记忆就默认选第一台在线设备；手填 IP / 端口会切到「手动」
+            selDev = new Selector();
+            selDev.Font = Program.UiFont(9f, false);
+            selDev.Items = new string[] { "没有在线设备（点刷新 / 填 IP）" };
+            selDev.SelectedIndex = 0;
+            selDev.ValueChanged += delegate
+            {
+                if (loadingConfig) return;
+                int idx = selDev.SelectedIndex;
+                if (idx < 0 || idx >= devSerials.Count) return;
+                string serial = devSerials[idx];
+                if (manualTarget)
+                {
+                    if (idx == 0) return;          // 还是「手动」那一项
+                    manualTarget = false;
+                }
+                if (serial.Length == 0)
+                {
+                    Cast.SelectedSerial = "";
+                    SaveConfig();
+                    if (castBg != null) castBg.Invalidate();
+                    return;
+                }
+                devSelSerial = serial;
+                Cast.SelectedSerial = serial;
+                // 选无线设备时顺手把 IP / 端口也填上，方便核对；选有线不动输入框
+                if (serial.IndexOf(':') > 0)
+                {
+                    loadingConfig = true;
+                    try
+                    {
+                        int c = serial.LastIndexOf(':');
+                        if (tbIp != null) tbIp.Text = serial.Substring(0, c);
+                        if (tbPort != null) tbPort.Text = serial.Substring(c + 1);
+                    }
+                    finally { loadingConfig = false; }
+                }
+                RebuildDeviceSelector();           // 去掉「手动」项后下标会变，重建保持选中正确
+                SaveConfig();
+                if (castBg != null) castBg.Invalidate();
+            };
+            Controls.Add(selDev);              // 放在顶栏和标签按钮同一排（只投屏页显示）
+            selDev.Visible = false;
+
+            cRefresh = MkIn(this, "刷新");
+            cRefresh.Visible = false;
+            cRefresh.Click += delegate { RefreshDevices(true); };
+
+            // 无线投屏要填的两栏：IP 和端口（手改 = 走手动地址，不再用下拉框里选中的设备）
             tbIp = new TextBox();
             tbIp.BorderStyle = BorderStyle.FixedSingle;
             tbIp.BackColor = Program.C_PANEL;
             tbIp.ForeColor = Program.C_TEXT;
             tbIp.Font = Program.UiFont(9f, false);
             tbIp.MaxLength = 64;
-            tbIp.TextChanged += delegate { SaveConfig(); };     // 敲完就记，不用等按“投”
+            tbIp.TextChanged += delegate
+            {
+                if (!loadingConfig) UseManualTarget();
+                SaveConfig();                                   // 敲完就记，不用等按“投”
+            };
             tbIp.KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; StartCast(Cast.ModeAudio); }
@@ -1936,7 +2199,11 @@ namespace TtsBar
             tbPort.ForeColor = Program.C_TEXT;
             tbPort.Font = Program.UiFont(9f, false);
             tbPort.MaxLength = 5;
-            tbPort.TextChanged += delegate { SaveConfig(); };
+            tbPort.TextChanged += delegate
+            {
+                if (!loadingConfig) UseManualTarget();
+                SaveConfig();
+            };
             tbPort.KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; StartCast(Cast.ModeAudio); }
@@ -1953,18 +2220,20 @@ namespace TtsBar
             cSingle = MkIn(castBg, "单击");
             cTap = MkIn(castBg, "双击");
             cScreenOff = MkIn(castBg, "手机熄屏：关");
+            cPair = MkIn(castBg, "扫码配对");
             cLog = MkIn(castBg, "日志");
 
             cVid.Click += delegate { StartCast(Cast.ModeVideo); };
             cAud.Click += delegate { StartCast(Cast.ModeAudio); };
             cBoth.Click += delegate { StartCast(Cast.ModeBoth); };
             cStop.Click += delegate { StopCast(false); };
-            cPrev.Click += delegate { SendMediaKey(87, "上一首"); };
+            cPrev.Click += delegate { SendMediaKey(88, "上一首"); };
             cPP.Click += delegate { SendMediaKey(85, "播放/暂停"); };
-            cNext.Click += delegate { SendMediaKey(88, "下一首"); };
+            cNext.Click += delegate { SendMediaKey(87, "下一首"); };
             cSingle.Click += delegate { SendTap(false); };
             cTap.Click += delegate { SendTap(true); };
             cScreenOff.Click += delegate { ToggleScreenOff(); };
+            cPair.Click += delegate { OpenPairDialog(); };
             cLog.Click += delegate { OpenCastLog(); };
         }
 
@@ -2031,6 +2300,7 @@ namespace TtsBar
             // 切页时窗口会长高一点，同样按中心对齐，别让窗口往上蹿
             Location = new Point(c.X - Width / 2, c.Y - Height / 2);
             ClampToScreen();
+            RefreshDevices(false);          // 进投屏页顺手扫一遍在线设备，填进下拉框
         }
 
         void ExitCastPage()
@@ -2061,6 +2331,7 @@ namespace TtsBar
                 // 标签和右上角四个图标始终在，其余控件跟着标签走
                 if (c == castBg || c == btnRead || c == btnCast
                     || c == btnRotate || c == btnPin || c == btnMin || c == btnClose) continue;
+                if (c == selDev || c == cRefresh) { c.Visible = castPage; continue; }
                 c.Visible = !castPage;
             }
             if (castBg != null)
@@ -2068,12 +2339,137 @@ namespace TtsBar
                 castBg.Visible = castPage;
                 if (castPage) castBg.BringToFront();
             }
+            if (castPage)
+            {
+                if (selDev != null) selDev.BringToFront();
+                if (cRefresh != null) cRefresh.BringToFront();
+            }
             if (btnRead != null) btnRead.BringToFront();
             if (btnCast != null) btnCast.BringToFront();
             if (castPage) UpdateCastVisual();
         }
 
-        // 投屏页的按钮排布：横版两排 + 底下一行状态；竖版一路竖着排
+        // 手改了 IP / 端口：切到「手动」项（下拉框第一项），不再用选中的在线设备
+        void UseManualTarget()
+        {
+            manualTarget = true;
+            devSelSerial = "";
+            Cast.SelectedSerial = "";
+            RebuildDeviceSelector();
+        }
+
+        // 重建下拉框：第一项可能是「手动 · ip:port」，后面是在线设备；
+        // 没有手动时：上次记忆的设备还在线就选它，不在线（或没记忆）就选第一台在线设备
+        void RebuildDeviceSelector()
+        {
+            if (selDev == null) return;
+            var items = new List<string>();
+            var serials = new List<string>();
+            int sel = 0;
+
+            if (manualTarget)
+            {
+                string ip = tbIp != null ? tbIp.Text.Trim() : "";
+                string port = tbPort != null ? tbPort.Text.Trim() : "";
+                string addr = ip.Length == 0 ? "手填 IP / 端口" : (port.Length == 0 ? ip : ip + ":" + port);
+                items.Add("手动 · " + addr);
+                serials.Add("");
+                sel = 0;
+            }
+
+            int devStart = items.Count;
+            foreach (var d in castDevices)
+            {
+                items.Add(d.Label);
+                serials.Add(d.Serial);
+            }
+
+            if (!manualTarget)
+            {
+                if (castDevices.Count > 0)
+                {
+                    int k = devSelSerial.Length > 0 ? serials.IndexOf(devSelSerial, devStart) : -1;
+                    if (k >= 0) sel = k;
+                    else
+                    {
+                        sel = devStart;                        // 没记忆 / 记忆的设备不在线：默认第一台
+                        devSelSerial = serials[sel];
+                    }
+                }
+                else if (devSelSerial.Length > 0)
+                {
+                    // 一台在线设备都没有但上次有记忆：留着它，无线的话投的时候会再尝试 adb connect
+                    items.Add("上次 · " + devSelSerial + "（未连接）");
+                    serials.Add(devSelSerial);
+                    sel = items.Count - 1;
+                }
+                else
+                {
+                    items.Add("没有在线设备（点刷新 / 填 IP）");
+                    serials.Add("");
+                    sel = 0;
+                }
+            }
+
+            devSerials = serials;
+            selDev.Items = items.ToArray();
+            selDev.SelectedIndex = sel;
+            selDev.Invalidate();
+            Cast.SelectedSerial = manualTarget ? "" : devSelSerial;
+        }
+
+        // 后台扫一遍 adb devices -l，把在线设备列进下拉框
+        void RefreshDevices(bool announce)
+        {
+            if (devRefreshing) { devRefreshPending = true; return; }
+            devRefreshing = true;
+            if (announce)
+            {
+                castNote = "… 正在查找在线设备";
+                if (castBg != null) castBg.Invalidate();
+            }
+            var th = new Thread(delegate()
+            {
+                List<Cast.DevInfo> list;
+                try { list = Cast.ListDevices(); }
+                catch { list = new List<Cast.DevInfo>(); }
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        devRefreshing = false;
+                        if (IsDisposed) return;
+                        ApplyDeviceList(list);
+                        if (announce)
+                        {
+                            castNote = list.Count == 0
+                                ? "○ 没有在线设备：插好 USB 并允许调试，或先配对 / 填 IP 端口"
+                                : "● 找到 " + list.Count + " 台在线设备（下拉框可选）";
+                            if (castBg != null) castBg.Invalidate();
+                        }
+                        if (devRefreshPending) { devRefreshPending = false; RefreshDevices(false); }
+                    });
+                }
+                catch { devRefreshing = false; }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        void ApplyDeviceList(List<Cast.DevInfo> list)
+        {
+            castDevices = list ?? new List<Cast.DevInfo>();
+            if (manualTarget) RebuildDeviceSelector();
+            else
+            {
+                // 自动选完之后把选中的设备记进配置
+                RebuildDeviceSelector();
+                SaveConfig();
+            }
+        }
+
+        // 投屏页的按钮排布：横版三排 + 底下一行状态；竖版一路竖着排
         void LayoutCastPage(int off)
         {
             if (castBg == null) return;
@@ -2083,45 +2479,49 @@ namespace TtsBar
 
             if (vertical)
             {
-                // 面板基准高 296（364-68）：IP/端口 → 4 种投法 → 上一首/下一首 → 播放/暂停 → 单击/双击 → 手机熄屏 → 日志，
-                // 底下留两行文字（投屏状态 / 最近一次操作结果），日志到 246，状态行从 250 起，不打架
-                tbIp.Bounds = R(8, 4, 100, 24, 0);
-                tbPort.Bounds = R(112, 4, 52, 24, 0);
+                // 面板基准高 296（364-68）：IP/端口/刷新 → 2×2 投法 → 上一首/下一首 → 播放/暂停 →
+                // 单击/双击 → 手机熄屏 → 扫码配对/日志，底下留两行文字（投屏状态 / 最近一次操作结果）
+                tbIp.Bounds = R(8, 4, 68, 24, 0);
+                tbPort.Bounds = R(80, 4, 44, 24, 0);
+                cRefresh.Bounds = R(128, top + 4, 36, 24, off);
                 tbIp.Font = Program.UiFont(Sf(9f), false);
                 tbPort.Font = Program.UiFont(Sf(9f), false);
 
-                cVid.Bounds = R(8, 30, VW - 16, 22, 0);
-                cAud.Bounds = R(8, 54, VW - 16, 22, 0);
-                cBoth.Bounds = R(8, 78, VW - 16, 22, 0);
-                cStop.Bounds = R(8, 102, VW - 16, 22, 0);
-
                 int cwm = (VW - 20) / 2;
-                cPrev.Bounds = R(8, 126, cwm, 22, 0);
-                cNext.Bounds = R(8 + cwm + 4, 126, cwm, 22, 0);
+                cVid.Bounds = R(8, 34, cwm, 24, 0);
+                cAud.Bounds = R(8 + cwm + 4, 34, cwm, 24, 0);
+                cBoth.Bounds = R(8, 62, cwm, 24, 0);
+                cStop.Bounds = R(8 + cwm + 4, 62, cwm, 24, 0);
 
-                cPP.Bounds = R(8, 150, VW - 16, 24, 0);
+                cPrev.Bounds = R(8, 92, cwm, 24, 0);
+                cNext.Bounds = R(8 + cwm + 4, 92, cwm, 24, 0);
 
-                cSingle.Bounds = R(8, 176, cwm, 22, 0);
-                cTap.Bounds = R(8 + cwm + 4, 176, cwm, 22, 0);
+                cPP.Bounds = R(8, 120, VW - 16, 26, 0);
 
-                cScreenOff.Bounds = R(8, 200, VW - 16, 22, 0);
-                cLog.Bounds = R(8, 224, VW - 16, 22, 0);
+                cSingle.Bounds = R(8, 150, cwm, 24, 0);
+                cTap.Bounds = R(8 + cwm + 4, 150, cwm, 24, 0);
+
+                cScreenOff.Bounds = R(8, 178, VW - 16, 24, 0);
+                // 扫码配对 / 日志 一行对半分
+                cPair.Bounds = R(8, 206, cwm, 24, 0);
+                cLog.Bounds = R(8 + cwm + 4, 206, cwm, 24, 0);
             }
             else
             {
-                // 横版面板基准高 93（132-39）：
-                // 第一行 = IP / 端口 + 四种投法；第二行 = 上一首 / 播放·暂停 / 下一首 / 单击 / 双击 / 手机熄屏 / 日志；底部一行状态文字
-                tbIp.Bounds = R(8, 3, 140, 24, 0);
-                tbPort.Bounds = R(152, 3, 54, 24, 0);
+                // 横版面板基准高 93（132-39）：两排 26px + 底部一行状态文字
+                // 第一行 = IP / 端口 + 四种投法 + 扫码配对；第二行 = 上一首 / 播放·暂停 / 下一首 / 单击 / 双击 / 手机熄屏 / 日志
+                tbIp.Bounds = R(8, 3, 124, 26, 0);
+                tbPort.Bounds = R(136, 3, 50, 26, 0);
                 tbIp.Font = Program.UiFont(Sf(9f), false);
                 tbPort.Font = Program.UiFont(Sf(9f), false);
 
-                int bw = (W - 214 - 8 - 3 * 4) / 4;
-                int x = 214, y = 3;
+                int bw = (W - 192 - 8 - 4 * 4) / 5;
+                int x = 192, y = 3;
                 cVid.Bounds = R(x, y, bw, 26, 0); x += bw + 4;
                 cAud.Bounds = R(x, y, bw, 26, 0); x += bw + 4;
                 cBoth.Bounds = R(x, y, bw, 26, 0); x += bw + 4;
-                cStop.Bounds = R(x, y, bw, 26, 0);
+                cStop.Bounds = R(x, y, bw, 26, 0); x += bw + 4;
+                cPair.Bounds = R(x, y, bw, 26, 0);
 
                 int bw2 = (W - 16 - 6 * 4) / 7;
                 x = 8; y = 32;
@@ -2134,13 +2534,13 @@ namespace TtsBar
                 cLog.Bounds = R(x, y, bw2, 26, 0);
             }
 
-            foreach (var b in new FlatBtn[] { cVid, cAud, cBoth, cStop, cPrev, cPP, cNext, cSingle, cTap, cScreenOff, cLog })
+            foreach (var b in new FlatBtn[] { cVid, cAud, cBoth, cStop, cPrev, cPP, cNext, cSingle, cTap, cScreenOff, cPair, cLog, cRefresh })
                 StyleBtn(b, 8.5f);
 
             if (!cueDone)
             {
                 cueDone = true;
-                SetCue(tbIp, "手机 IP（留空=USB 有线）");
+                SetCue(tbIp, "手机 IP");
                 SetCue(tbPort, "端口");
             }
         }
@@ -2153,14 +2553,6 @@ namespace TtsBar
         {
             try { SendMsgStr(tb.Handle, EM_SETCUEBANNER, (IntPtr)1, text); }
             catch { }
-        }
-
-        ToolStripMenuItem MediaItem(string text, int keyCode)
-        {
-            var it = new ToolStripMenuItem(text);
-            it.ForeColor = Program.C_TEXT;
-            it.Click += delegate { SendMediaKey(keyCode, text); };
-            return it;
         }
 
         // 点了就返回，真活扔后台：一趟 adb 200ms 上下，按键后还要等手机反应，
@@ -2224,7 +2616,7 @@ namespace TtsBar
         {
             errBox = null;
 
-            // 上一首 / 下一首：只发媒体键（87 / 88），不做任何滑屏适配
+            // 上一首 / 下一首：只发媒体键（下一首 87 / 上一首 88），不做任何滑屏适配
             if (keyCode == 87 || keyCode == 88)
             {
                 string e0 = Cast.MediaKey(keyCode);
@@ -2297,21 +2689,14 @@ namespace TtsBar
             return st;
         }
 
-        ToolStripMenuItem CastItem(string text, string mode)
-        {
-            var it = new ToolStripMenuItem(text);
-            it.ForeColor = Program.C_TEXT;
-            it.Click += delegate { StartCast(mode); };
-            return it;
-        }
-
         void StartCast(string mode)
         {
             string ip = tbIp != null ? tbIp.Text.Trim() : "";
             string port = tbPort != null ? tbPort.Text.Trim() : "";
+            string pick = manualTarget ? "" : devSelSerial;
             bool off = screenOff && mode != Cast.ModeAudio;      // 熄屏选项只对带画面的两种投法有效
-            string err = Cast.Start(mode, ip, port, off);
-            SaveConfig();                     // 填过的 IP / 端口记下来，下次不用再敲
+            string err = Cast.Start(mode, ip, port, off, pick);
+            SaveConfig();                     // 填过的 IP / 端口 / 选中的设备记下来，下次不用再挑
             if (err != null)
             {
                 castNote = "✕ 启动失败：" + err.Replace("\r", " ").Replace("\n", " ");
@@ -2322,7 +2707,7 @@ namespace TtsBar
                     MessageBox.Show(this, err, "手机投屏", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            string via = Cast.Serial.IndexOf(':') >= 0 ? "无线 " : "有线 ";
+            string via = Cast.IsWirelessSerial(Cast.Serial) ? "无线 " : "有线 ";
             castNote = "● 已启动：" + Cast.ModeLabel(mode) + "（" + via + Cast.Serial + "）" + (off ? " · 手机熄屏" : "");
             lblTip.Text = "● 投屏：" + Cast.ModeLabel(mode);
             lblTip.ForeColor = Program.C_ACCENT;
@@ -2402,6 +2787,38 @@ namespace TtsBar
             catch { }
         }
 
+        // 「扫码配对」：弹出二维码，手机扫一下完成无线调试配对，成功后把 IP / 端口填进上面两栏
+        void OpenPairDialog()
+        {
+            if (pairForm != null && !pairForm.IsDisposed)
+            {
+                pairForm.Activate();
+                return;
+            }
+            var dlg = new PairForm(delegate(string serial, string ip, string port)
+            {
+                devSelSerial = serial;
+                manualTarget = false;
+                loadingConfig = true;
+                try
+                {
+                    if (tbIp != null) tbIp.Text = ip;
+                    if (tbPort != null) tbPort.Text = port;
+                }
+                finally { loadingConfig = false; }
+                Cast.SelectedSerial = serial;
+                SaveConfig();
+                RefreshDevices(false);      // 新配对的设备已经 adb connect 上了，重新刷一遍下拉框并选中它
+                castNote = "● 配对成功：" + serial + "（已填入 IP / 端口）";
+                UpdateCastVisual();
+                lblTip.Text = "● 配对成功，可以投屏了";
+                lblTip.ForeColor = Program.C_ACCENT;
+            });
+            pairForm = dlg;
+            dlg.FormClosed += delegate { pairForm = null; };
+            dlg.Show(this);
+        }
+
         // ---------------- 配置 ----------------
 
         void LoadConfig()
@@ -2414,6 +2831,7 @@ namespace TtsBar
             bool vert = false;
             string castIpCfg = "";
             string castPortCfg = "";
+            string castSerialCfg = "";
             bool screenOffCfg = false;
             try
             {
@@ -2469,6 +2887,8 @@ namespace TtsBar
                             castIpCfg = Convert.ToString(d["castIp"]);
                         if (d.ContainsKey("castPort") && d["castPort"] != null)
                             castPortCfg = Convert.ToString(d["castPort"]);
+                        if (d.ContainsKey("castSerial") && d["castSerial"] != null)
+                            castSerialCfg = Convert.ToString(d["castSerial"]);
                         if (d.ContainsKey("castScreenOff") && d["castScreenOff"] != null)
                         {
                             try { screenOffCfg = Convert.ToBoolean(d["castScreenOff"]); } catch { }
@@ -2502,8 +2922,11 @@ namespace TtsBar
             if (btnPin != null) btnPin.FillColor = pinned ? Program.C_ACCENT : Program.C_PANEL;
             if (bgSlider != null) bgSlider.SetValueSilent(bgAlpha);
 
-            // 投屏页的两个输入框：IP / 端口（留空就走 USB 有线），以及手机熄屏选项
+            // 投屏页的两个输入框：IP / 端口（留空就走 USB 有线），以及手机熄屏选项、上次选中的设备
             screenOff = screenOffCfg;
+            devSelSerial = castSerialCfg != null ? castSerialCfg.Trim() : "";
+            manualTarget = false;
+            Cast.SelectedSerial = devSelSerial;
             UpdateScreenOffVisual();
             loadingConfig = true;          // 回填时别触发 TextChanged 又写一遍配置
             try
@@ -2530,6 +2953,7 @@ namespace TtsBar
             d["castIp"] = tbIp != null ? tbIp.Text.Trim() : "";
             d["castPort"] = tbPort != null ? tbPort.Text.Trim() : "";
             d["castScreenOff"] = screenOff;
+            d["castSerial"] = devSelSerial ?? "";
             try
             {
                 var ser = new JavaScriptSerializer();
@@ -2682,5 +3106,461 @@ namespace TtsBar
             lblTip.ForeColor = Program.C_ACCENT;
         }
 
+    }
+
+    /// <summary>
+    /// 扫码配对窗口：点「配对」生成二维码（内容 WIFI:T:ADB;S:名称;P:密码;;），
+    /// 手机在「无线调试 → 使用二维码配对设备」里扫一下，后台轮询 adb mdns services
+    /// 等手机广播 _adb-tls-pairing._tcp，发现后 adb pair 完成配对，
+    /// 再等 _adb-tls-connect._tcp 拿到无线调试的连接端口，adb connect 连上并回填 IP / 端口。
+    /// </summary>
+    class PairForm : Form
+    {
+        readonly Action<string, string, string> onPaired;     // 参数：serial、IP、端口
+        PictureBox qrBox;
+        Label lblStatus, lblHelp, lblTitle, lblManual;
+        FlatBtn btnRegen, btnClose, btnPair;
+        TextBox tbPairIp, tbPairPort, tbPairCode;
+        volatile int session;                                  // 每次重新生成就 +1，旧的后台线程看到不一致就自行退出
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        public PairForm(Action<string, string, string> onPaired)
+        {
+            this.onPaired = onPaired;
+            Text = "配对设备";
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Program.C_BG;
+            ForeColor = Program.C_TEXT;
+            Font = Program.UiFont(9f, false);
+            ClientSize = new Size(360, 500);
+            KeyPreview = true;
+
+            lblTitle = new Label();
+            lblTitle.Text = "手机扫码 / 手动配对（无线调试）";
+            lblTitle.Font = Program.UiFont(11f, true);
+            lblTitle.ForeColor = Program.C_TEXT;
+            lblTitle.TextAlign = ContentAlignment.MiddleCenter;
+            lblTitle.Bounds = new Rectangle(0, 10, 360, 26);
+            Controls.Add(lblTitle);
+
+            qrBox = new PictureBox();
+            qrBox.BackColor = Color.White;
+            qrBox.Bounds = new Rectangle(42, 38, 276, 276);
+            qrBox.SizeMode = PictureBoxSizeMode.CenterImage;
+            Controls.Add(qrBox);
+
+            lblHelp = new Label();
+            lblHelp.Text = "手机打开：设置 → 开发者选项 → 无线调试 →\n「使用二维码配对设备」，对准屏幕扫一下";
+            lblHelp.Font = Program.UiFont(8.5f, false);
+            lblHelp.ForeColor = Program.C_DIM;
+            lblHelp.TextAlign = ContentAlignment.MiddleCenter;
+            lblHelp.Bounds = new Rectangle(16, 318, 328, 34);
+            Controls.Add(lblHelp);
+
+            lblManual = new Label();
+            lblManual.Text = "或手动输入手机上的 IP / 端口 / 配对码：";
+            lblManual.Font = Program.UiFont(8.5f, false);
+            lblManual.ForeColor = Program.C_DIM;
+            lblManual.TextAlign = ContentAlignment.MiddleCenter;
+            lblManual.Bounds = new Rectangle(16, 356, 328, 20);
+            Controls.Add(lblManual);
+
+            tbPairIp = MakeDlgInput(new Rectangle(20, 380, 122, 26), 64);
+            tbPairPort = MakeDlgInput(new Rectangle(148, 380, 58, 26), 5);
+            tbPairCode = MakeDlgInput(new Rectangle(212, 380, 70, 26), 12);
+            btnPair = MakeDlgBtn("配对", new Rectangle(288, 380, 52, 26));
+            btnPair.Click += delegate { StartManualPair(); };
+
+            lblStatus = new Label();
+            lblStatus.Text = "○ 等待手机扫码…";
+            lblStatus.Font = Program.UiFont(9f, false);
+            lblStatus.ForeColor = Program.C_DIM;
+            lblStatus.TextAlign = ContentAlignment.MiddleCenter;
+            lblStatus.Bounds = new Rectangle(16, 412, 328, 28);
+            Controls.Add(lblStatus);
+
+            btnRegen = MakeDlgBtn("重新生成", new Rectangle(20, 452, 150, 34));
+            btnRegen.Click += delegate { StartSession(); };
+            btnClose = MakeDlgBtn("关闭", new Rectangle(190, 452, 150, 34));
+            btnClose.Click += delegate { Close(); };
+
+            KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { Close(); return; }
+                if (e.KeyCode == Keys.Enter && ActiveControl is TextBox)
+                {
+                    e.SuppressKeyPress = true;
+                    StartManualPair();
+                }
+            };
+        }
+
+        TextBox MakeDlgInput(Rectangle r, int maxLen)
+        {
+            var tb = new TextBox();
+            tb.BorderStyle = BorderStyle.FixedSingle;
+            tb.BackColor = Program.C_PANEL;
+            tb.ForeColor = Program.C_TEXT;
+            tb.Font = Program.UiFont(9f, false);
+            tb.MaxLength = maxLen;
+            tb.Bounds = r;
+            Controls.Add(tb);
+            return tb;
+        }
+
+        void SetCue(TextBox tb, string text)
+        {
+            try { SendMessage(tb.Handle, 0x1501, (IntPtr)1, text); }
+            catch { }
+        }
+
+        FlatBtn MakeDlgBtn(string text, Rectangle r)
+        {
+            var b = new FlatBtn();
+            b.Text = text;
+            b.Font = Program.UiFont(9f, false);
+            b.FillColor = Program.C_PANEL;
+            b.TextColor = Program.C_TEXT;
+            b.Radius = 6;
+            b.Bounds = r;
+            Controls.Add(b);
+            return b;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            var wa = Screen.FromControl(this).WorkingArea;
+            int x, y;
+            if (Owner != null)
+            {
+                // 优先放在控制条上方，上面放不下就放下面
+                x = Owner.Left + (Owner.Width - Width) / 2;
+                y = Owner.Top - Height - 10;
+                if (y < wa.Top) y = Owner.Bottom + 10;
+            }
+            else
+            {
+                x = wa.Left + (wa.Width - Width) / 2;
+                y = wa.Top + (wa.Height - Height) / 2;
+            }
+            if (x < wa.Left) x = wa.Left;
+            if (x + Width > wa.Right) x = wa.Right - Width;
+            if (y < wa.Top) y = wa.Top;
+            if (y + Height > wa.Bottom) y = wa.Bottom - Height;
+            Location = new Point(x, y);
+            SetCue(tbPairIp, "手机 IP");
+            SetCue(tbPairPort, "端口");
+            SetCue(tbPairCode, "配对码");
+            StartSession();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            session++;                                  // 让还在轮询的后台线程退出
+            try
+            {
+                var img = qrBox.Image;
+                qrBox.Image = null;
+                if (img != null) img.Dispose();
+            }
+            catch { }
+            base.OnFormClosed(e);
+        }
+
+        // 新一轮：随机名称 / 6 位密码 → 画二维码 → 后台等手机扫码
+        void StartSession()
+        {
+            int my = ++session;
+            string name = "ADB_WIFI_" + RandHex(8);
+            string code = RandDigits(6);
+            string payload = "WIFI:T:ADB;S:" + name + ";P:" + code + ";;";
+
+            // 先把开始前就存在的 mDNS 服务记下来，免得误配到旧设备
+            string dummy;
+            var before = ListMdns(out dummy);
+
+            try
+            {
+                var old = qrBox.Image;
+                qrBox.Image = QrCodeGen.ToBitmap(payload, 264, 4);
+                if (old != null) old.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SetStatus(my, "✕ 二维码生成失败：" + OneLine(ex.Message), true);
+                return;
+            }
+            Cast.WriteLog("[TtsBar] 扫码配对：已生成二维码（名称 " + name + "），等待手机「使用二维码配对设备」扫码");
+            SetStatus(my, "○ 等待手机扫码…", false);
+
+            string nm = name, cd = code;
+            var th = new Thread(delegate()
+            {
+                try { DoPair(my, nm, cd, before); }
+                catch (Exception ex) { SetStatus(my, "✕ 配对出错：" + OneLine(ex.Message), true); }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        // 后台线程：等配对服务 → adb pair → 等连接端口 → adb connect → 回调界面
+        void DoPair(int my, string name, string code, Dictionary<string, string> before)
+        {
+            if (Cast.FindAdb() == null)
+            {
+                SetStatus(my, "✕ 没有找到 adb.exe（它一般和 scrcpy.exe 在同一个目录里）", true);
+                return;
+            }
+            string pairAddr = null;
+            DateTime deadline = DateTime.Now.AddSeconds(180);
+            while (DateTime.Now < deadline && my == session && !IsDisposed)
+            {
+                string raw;
+                var cur = ListMdns(out raw);
+                foreach (var kv in cur)
+                {
+                    if (kv.Key.IndexOf("_adb-tls-pairing._tcp", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    bool isNew = !before.ContainsKey(kv.Key);
+                    if (!isNew && kv.Value != name) continue;          // 旧的、名字又对不上 -> 跳过
+                    string addr = kv.Key.Substring(kv.Key.IndexOf('|') + 1);
+                    if (pairAddr == null || kv.Value == name) pairAddr = addr;
+                    if (kv.Value == name) break;
+                }
+                if (pairAddr != null) break;
+                Thread.Sleep(700);
+            }
+            if (my != session || IsDisposed) return;
+            if (pairAddr == null)
+            {
+                SetStatus(my, "○ 等待超时（3 分钟），点「重新生成」再扫一次", false);
+                return;
+            }
+
+            SetStatus(my, "● 发现手机，正在配对…", false);
+            Cast.WriteLog("[TtsBar] 扫码配对：发现配对服务 " + pairAddr + "，执行 adb pair");
+            string pairOut;
+            string pairErr = Cast.RunAdb("pair " + pairAddr + " " + code, out pairOut);
+            string combined = ((pairErr ?? "") + "\n" + (pairOut ?? "")).Trim();
+            Cast.WriteLog("[TtsBar] adb pair " + pairAddr + " -> " + OneLine(combined));
+            if (my != session || IsDisposed) return;
+            if (combined.IndexOf("Successfully paired", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                SetStatus(my, "✕ 配对失败：" + FirstLine(combined), true);
+                return;
+            }
+
+            // 配对已经成功，接下来等手机广播无线调试的连接端口
+            string ip = pairAddr.Substring(0, pairAddr.LastIndexOf(':'));
+            FinishPair(my, ip, before);
+        }
+
+        // 后台线程：等连接端口（mDNS 广播，兜底看 adb devices）→ adb connect → 回调界面
+        void FinishPair(int my, string ip, Dictionary<string, string> before)
+        {
+            SetStatus(my, "● 已配对，正在获取连接端口…", false);
+            string connectAddr = null;
+            DateTime dl2 = DateTime.Now.AddSeconds(20);
+            while (DateTime.Now < dl2 && my == session && !IsDisposed)
+            {
+                string raw;
+                var cur = ListMdns(out raw);
+                foreach (var kv in cur)
+                {
+                    if (kv.Key.IndexOf("_adb-tls-connect._tcp", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    string addr = kv.Key.Substring(kv.Key.IndexOf('|') + 1);
+                    if (!addr.StartsWith(ip + ":")) continue;
+                    bool isNew = !before.ContainsKey(kv.Key);
+                    if (connectAddr == null || isNew) connectAddr = addr;
+                    if (isNew) break;
+                }
+                if (connectAddr != null) break;
+                Thread.Sleep(600);
+            }
+            // 没等到广播就看看 adb devices 里是不是已经自动连上了
+            if (connectAddr == null)
+            {
+                string devOut;
+                Cast.RunAdb("devices", out devOut);
+                foreach (string raw in (devOut ?? "").Split('\n'))
+                {
+                    string line = raw.Trim();
+                    if (line.IndexOf("\tdevice") < 0) continue;
+                    string[] parts = line.Split(new char[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length == 0) continue;
+                    if (parts[0].StartsWith(ip + ":")) { connectAddr = parts[0]; break; }
+                }
+            }
+            if (my != session || IsDisposed) return;
+            if (connectAddr == null)
+            {
+                SetStatus(my, "✕ 已配对，但没等到连接端口；在手机上关掉再打开一次「无线调试」", true);
+                return;
+            }
+
+            string connErr = Cast.AdbConnect(connectAddr);
+            if (my != session || IsDisposed) return;
+            if (connErr != null)
+            {
+                SetStatus(my, "✕ 已配对但连接失败：" + FirstLine(connErr), true);
+                return;
+            }
+
+            Cast.WriteLog("[TtsBar] 配对成功：" + connectAddr);
+            SetStatus(my, "● 配对成功：" + connectAddr + "（已填入 IP / 端口）", false);
+            string port = connectAddr.Substring(ip.Length + 1);
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (my != session || IsDisposed) return;
+                    if (onPaired != null) onPaired(connectAddr, ip, port);
+                });
+            }
+            catch { }
+        }
+
+        // 手动配对：用手机「使用配对码配对设备」弹窗里显示的 IP / 端口 / 6 位配对码
+        void StartManualPair()
+        {
+            string ip = tbPairIp.Text.Trim();
+            string port = tbPairPort.Text.Trim();
+            string code = tbPairCode.Text.Trim();
+            if (ip.Length == 0 || port.Length == 0 || code.Length == 0)
+            {
+                SetStatusNow("✕ 请把 IP、端口、配对码都填上", true);
+                return;
+            }
+            int pn;
+            if (!int.TryParse(port, out pn) || pn < 1 || pn > 65535)
+            {
+                SetStatusNow("✕ 端口不对（应是 1~65535 的数字）", true);
+                return;
+            }
+            if (Cast.FindAdb() == null)
+            {
+                SetStatusNow("✕ 没有找到 adb.exe（它一般和 scrcpy.exe 在同一个目录里）", true);
+                return;
+            }
+            int my = ++session;                 // 停掉扫码那边还在等的线程，免得两边抢配对服务
+            string addr = ip + ":" + port;
+            Cast.WriteLog("[TtsBar] 手动配对：" + addr + "，执行 adb pair");
+            SetStatus(my, "… 正在配对 " + addr + "…", false);
+
+            string ip0 = ip, addr0 = addr, code0 = code;
+            var th = new Thread(delegate()
+            {
+                try
+                {
+                    string dummy;
+                    var before = ListMdns(out dummy);
+                    string pairOut;
+                    string pairErr = Cast.RunAdb("pair " + addr0 + " " + code0, out pairOut);
+                    string combined = ((pairErr ?? "") + "\n" + (pairOut ?? "")).Trim();
+                    Cast.WriteLog("[TtsBar] 手动 adb pair " + addr0 + " -> " + OneLine(combined));
+                    if (my != session || IsDisposed) return;
+                    if (combined.IndexOf("Successfully paired", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        string msg = FirstLine(combined);
+                        if (msg.IndexOf("Failed", StringComparison.OrdinalIgnoreCase) >= 0)
+                            msg += "（配对码不对，或手机上的配对弹窗已经关了）";
+                        SetStatus(my, "✕ 配对失败：" + msg, true);
+                        return;
+                    }
+                    FinishPair(my, ip0, before);
+                }
+                catch (Exception ex) { SetStatus(my, "✕ 配对出错：" + OneLine(ex.Message), true); }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        void SetStatusNow(string text, bool err)
+        {
+            lblStatus.Text = text;
+            lblStatus.ForeColor = err ? Program.C_ERR
+                             : (text.StartsWith("●") ? Program.C_GREEN : Program.C_DIM);
+        }
+
+        // 解析 adb mdns services：key = 类型|ip:端口，value = 实例名（只收 _adb-tls-* 的 IPv4 条目）
+        static Dictionary<string, string> ListMdns(out string raw)
+        {
+            var d = new Dictionary<string, string>();
+            string outp;
+            string err = Cast.RunAdb("mdns services", out outp);
+            raw = outp ?? "";
+            if (err != null) return d;
+            foreach (string r in raw.Split('\n'))
+            {
+                string line = r.Trim();
+                if (line.Length == 0 || line.StartsWith("List of discovered")) continue;
+                string[] parts = line.Split(new char[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 3) continue;
+                string inst = parts[0];
+                string type = parts[1];
+                string addr = parts[parts.Length - 1];
+                if (type.IndexOf("_adb-tls-", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                int c1 = addr.IndexOf(':');
+                if (c1 <= 0 || c1 != addr.LastIndexOf(':')) continue;      // 只要 IPv4:端口
+                d[type + "|" + addr] = inst;
+            }
+            return d;
+        }
+
+        void SetStatus(int my, string text, bool err)
+        {
+            if (my != session || IsDisposed) return;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (my != session || IsDisposed) return;
+                    lblStatus.Text = text;
+                    lblStatus.ForeColor = err ? Program.C_ERR
+                                     : (text.StartsWith("●") ? Program.C_GREEN : Program.C_DIM);
+                });
+            }
+            catch { }
+        }
+
+        static string OneLine(string s)
+        {
+            string t = s ?? "";
+            return t.Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        static string FirstLine(string s)
+        {
+            foreach (string raw in (s ?? "").Split('\n'))
+            {
+                string t = raw.Trim();
+                if (t.Length > 0) return t;
+            }
+            return "（无输出）";
+        }
+
+        static string RandHex(int n)
+        {
+            var bytes = new byte[(n + 1) / 2];
+            using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider()) rng.GetBytes(bytes);
+            var sb = new StringBuilder();
+            foreach (byte b in bytes) sb.Append(b.ToString("X2"));
+            return sb.ToString(0, n);
+        }
+
+        static string RandDigits(int n)
+        {
+            var bytes = new byte[n];
+            using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider()) rng.GetBytes(bytes);
+            var sb = new StringBuilder();
+            foreach (byte b in bytes) sb.Append((b % 10).ToString());
+            return sb.ToString();
+        }
     }
 }
