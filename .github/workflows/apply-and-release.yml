@@ -1,0 +1,103 @@
+name: apply-local-update-and-release
+
+on:
+  push:
+    paths:
+      - '.push_patch/GO'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: 'x64'
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install edge-tts pywin32 mutagen pillow
+
+      - name: Apply source patch and build app.ico
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $b64 = (Get-Content .push_patch/b64.txt -Raw).Trim()
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\patches.tgz", [Convert]::FromBase64String($b64))
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\patches" | Out-Null
+          tar -xzf "$env:RUNNER_TEMP\patches.tgz" -C "$env:RUNNER_TEMP\patches"
+          git apply --whitespace=nowarn "$env:RUNNER_TEMP\patches\changes.patch"
+          python "$env:RUNNER_TEMP\patches\icongen.py" "$env:RUNNER_TEMP\patches"
+          Copy-Item "$env:RUNNER_TEMP\patches\app_new.ico" "app.ico" -Force
+
+      - name: Download scrcpy 5.0.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-win64-v5.0.1.zip'
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\scrcpy.zip"
+          Expand-Archive "$env:RUNNER_TEMP\scrcpy.zip" -DestinationPath "$env:RUNNER_TEMP\scrcpy" -Force
+          $dir = Get-ChildItem "$env:RUNNER_TEMP\scrcpy" -Directory | Select-Object -First 1
+          if (-not $dir -or -not (Test-Path (Join-Path $dir.FullName 'scrcpy.exe'))) { throw 'scrcpy 解压后没找到 scrcpy.exe' }
+          "SCRCPY_DIR=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Package installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = (python -c "import sys; print(sys.executable)") | Select-Object -First 1
+          $pyDir = Split-Path -Parent $py
+          "Using PythonDir: $pyDir"
+          "Using ScrcpyDir: $env:SCRCPY_DIR"
+          pwsh -NoProfile -File .\package.ps1 -Version 1.0.4 -ScrcpyDir $env:SCRCPY_DIR -PythonDir $pyDir
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed: $LASTEXITCODE" }
+          $zip = "dist\EdgeTTS-v1.0.4.zip"
+          if (-not (Test-Path $zip)) { throw "没有生成安装包：$zip" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try { $joined = ($archive.Entries | ForEach-Object { $_.FullName }) -join "`n" } finally { $archive.Dispose() }
+          foreach ($need in @('bin[\\/]TtsBar\.exe', 'bin[\\/]app\.ico', 'bin[\\/]speak\.py', 'python[\\/]python\.exe', 'scrcpy[\\/]scrcpy\.exe', 'scrcpy[\\/]adb\.exe', 'scrcpy[\\/]scrcpy-server', 'README\.md')) {
+            if ($joined -notmatch $need) { throw "安装包缺少：$need" }
+          }
+          $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+          "安装包检查通过：$zip（$mb MB）"
+
+      - name: Commit source and docs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -r .push_patch
+          git rm .github/workflows/apply-and-release.yml
+          git add -A
+          git commit -m "feat: 1.0.4 紧凑托盘菜单、朗读播放项、单击/双击与文档更新"
+          git push origin HEAD:main
+
+      - name: Publish GitHub Release v1.0.4
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $notes = @'
+          ## 更新内容
+
+          - 托盘右键菜单改为紧凑单层样式（无子菜单），菜单文字垂直居中
+          - 新增「播放 / 暂停（朗读）」「单击（手机）」「双击（手机）」菜单项
+          - 移除「切换到竖版 / 横版」「最小化到任务栏」菜单项
+          - 保留手机投屏与媒体控制：只投画面、只投声音、音画同投、停止投屏、播放/暂停、上一首、下一首
+          - 收录多尺寸程序图标 `app.ico`，安装包内附 scrcpy 5.0.1 与便携 Python 运行时
+
+          ## 下载
+
+          下载 `EdgeTTS-v1.0.4.zip` 解压即用，双击 `bin\TtsBar.exe`。
+          '@
+          gh release create v1.0.4 "dist\EdgeTTS-v1.0.4.zip" --target main --title "Edge-TTS 朗读控制条 v1.0.4" --notes $notes
